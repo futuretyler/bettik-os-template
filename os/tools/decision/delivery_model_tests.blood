@@ -1,0 +1,109 @@
+namespace decision
+
+// Either caller can retry the same message, including when the first driver's
+// sender is still alive. Keep the physical outcome independent of the policy.
+@derive(Copy, Eq, Hash)
+enum Parcel { Missed, Starting, Running, Lost, Exited(u32), Confirmed }
+
+@derive(Copy, Eq, Hash)
+struct Dispatch {
+    phase: Parcel = .Missed
+    driver: Option<Caller> = .None
+    retried: bool = false
+}
+
+fn Dispatch.status(s: Dispatch) -> Delivery {
+    match s.phase {
+        .Missed => .Missed,
+        .Confirmed => .Sent,
+        .Exited(code) => sending_status(Job { finished: true }, code),
+        _ => sending_status(Job {
+            driver: s.driver != .None, starting: s.phase == .Starting, worker: s.phase == .Running,
+        }, 0),
+    }
+}
+
+@derive(Copy)
+enum DeliveryMove { Claim(Caller, bool, bool), Launch, Interrupt, LoseSender, Exit(u32) }
+
+struct Deliveries {}
+
+impl verify.Model<Dispatch, DeliveryMove> for Deliveries {
+    fn init(_m: Self, mut out: Vec<Dispatch>) { out.push(Dispatch {}) }
+
+    fn actions(_m: Self, s: Dispatch, mut out: Vec<DeliveryMove>) {
+        for caller in [Caller.A, .B] {
+            if s.driver == .Some(caller) { continue }
+            out.push(.Claim(caller, false, false))
+            out.push(.Claim(caller, true, false))
+            out.push(.Claim(caller, false, true))
+        }
+        if s.driver != .None { out.push(.Interrupt) }
+        if s.phase == .Starting { out.push(.Launch) }
+        if s.phase is .Starting | .Running { out.push(.LoseSender) }
+        if s.phase == .Running {
+            for code in [0u32, 1, 75] { out.push(.Exit(code)) }
+        }
+    }
+
+    fn step(_m: Self, s: Dispatch, e: DeliveryMove) -> Option<Dispatch> {
+        let next = s
+        match e {
+            .Claim(caller, sent, unsent) => match redeliver(s.status(), sent, unsent, true) {
+                .Send => {
+                    next.driver = .Some(caller)
+                    next.phase = .Starting
+                    next.retried = s.retried || s.phase == .Lost
+                },
+                .Confirm => next.phase = .Confirmed,
+                _ => {},
+            },
+            .Launch => next.phase = .Running,
+            .Interrupt => next.driver = .None,
+            .LoseSender => next.phase = .Lost,
+            .Exit(code) => { next.driver = .None; next.phase = .Exited(code) },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Dispatch, mut broken: Vec<verify.FailureId>) {
+        let busy = s.driver != .None || (s.phase is .Starting | .Running)
+        let closed = s.phase == .Confirmed || s.phase == .Exited(0)
+        for sent in [false, true] {
+            for unsent in [false, true] {
+                if sent && unsent { continue }
+                let action = redeliver(s.status(), sent, unsent, true)
+                if busy && action != .Busy {
+                    broken.push(verify.FailureId.invariant("claim", .Custom("live_sender")))
+                }
+                if closed && action != .AlreadySent {
+                    broken.push(verify.FailureId.invariant("receipt", .Custom("reopened")))
+                }
+                if !busy && (s.phase == .Lost || s.phase == .Exited(75)) {
+                    let expected: Redelivery = if sent { .Confirm } else if unsent { .Send } else { .Check }
+                    if action != expected {
+                        broken.push(verify.FailureId.invariant("retry", .Custom("wrong_confirmation")))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a detached sender can finish and an uncertain retry needs confirmation" {
+    let graph = verify.spec<Deliveries, Dispatch, DeliveryMove>(Deliveries {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let orphan = false
+    let confirmed = false
+    let delivered = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.phase == .Running && s.driver == .None { orphan = true }
+            if s.phase == .Confirmed { confirmed = true }
+            if s.retried && s.phase == .Exited(0) { delivered = true }
+        }
+    }
+    assert orphan
+    assert confirmed
+    assert delivered
+}

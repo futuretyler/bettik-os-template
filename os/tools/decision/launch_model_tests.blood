@@ -1,0 +1,249 @@
+namespace decision
+
+// Bounded state-space model checking for workflow launch authorization,
+// request-key idempotency, lost acknowledgments, changed payloads,
+// direct vs queued launches, watcher-initiated fixes and ownership/capacity.
+
+@derive(Copy, Eq, Hash)
+enum Payload { V1, V2 }
+
+@derive(Copy, Eq, Hash)
+enum WatcherState { Idle, ActiveFix, Done }
+
+@derive(Copy, Eq, Hash)
+struct LaunchWorld {
+    // Project ownership: None (unclaimed), Some(A), Some(B)
+    owner: Option<Caller> = .Some(.A)
+    // Task 1: build-pr task with payload V1, starts Draft -> Approved -> Working
+    task_state: State = .Draft
+    task_payload: Payload = .V1
+    task_file_changed: bool = false
+    // Request key "task:1:1" recorded in `requests` table with its payload
+    key_recorded: Option<Payload> = .None
+    // Active build run count (at most 1 per resource key, capped by limit=1)
+    active_builds: u32 = 0
+    queued_builds_created: u32 = 0
+    watcher_fix_ran: bool = false
+    // Whether caller A received ack for its queued launch (lost ack -> retry)
+    caller_a_acked: bool = false
+    // Watcher state for PR #1 (fix payload = V1)
+    watcher: WatcherState = .Idle
+    // Track whether any forbidden launch succeeded
+    violated_duplicate: bool = false
+    violated_changed_reuse: bool = false
+    violated_queue_bypass: bool = false
+    violated_watcher_scope: bool = false
+    violated_capacity: bool = false
+    violated_ownership: bool = false
+}
+
+@derive(Copy)
+enum LaunchMove {
+    ApproveTask,
+    EditTaskFile,
+    // Queued launch by caller with key "task:1:1" and payload (V1 or V2), ack_received
+    QueuedLaunch(Caller, Payload, bool),
+    // Direct build launch by caller (no request key), matching_task or generated_file
+    DirectBuild(Caller, bool, bool),
+    // Watcher lifecycle and fix launch attempts (matching payload & pr, or mismatched)
+    StartWatcher,
+    FinishWatcher,
+    WatcherFix(Caller, bool, bool),
+    // Complete an active build run
+    CompleteBuild,
+    // Handoff ownership A -> B
+    HandoffToB,
+}
+
+fn LaunchWorld.can_write(s: LaunchWorld, caller: Caller) -> bool {
+    let owned = s.owner != .None && s.owner != .Some(caller)
+    access(.All, .Write, owned, false) == .Allow
+}
+
+struct LaunchModel {}
+
+impl verify.Model<LaunchWorld, LaunchMove> for LaunchModel {
+    fn init(_m: Self, mut out: Vec<LaunchWorld>) {
+        out.push(LaunchWorld {})
+    }
+
+    fn actions(_m: Self, s: LaunchWorld, mut out: Vec<LaunchMove>) {
+        if s.task_state == .Draft { out.push(.ApproveTask) }
+        if !s.task_file_changed && s.task_state == .Approved { out.push(.EditTaskFile) }
+        for caller in [Caller.A, .B] {
+            for payload in [Payload.V1, .V2] {
+                out.push(.QueuedLaunch(caller, payload, true))
+                if !s.caller_a_acked && caller == .A && payload == .V1 {
+                    out.push(.QueuedLaunch(caller, payload, false))
+                }
+            }
+            out.push(.DirectBuild(caller, true, false))
+            out.push(.DirectBuild(caller, false, true))
+            out.push(.DirectBuild(caller, false, false))
+        }
+        if s.watcher == .Idle { out.push(.StartWatcher) }
+        if s.watcher == .ActiveFix { out.push(.FinishWatcher) }
+        for caller in [Caller.A, .B] {
+            out.push(.WatcherFix(caller, true, true))
+            out.push(.WatcherFix(caller, false, true))
+            out.push(.WatcherFix(caller, true, false))
+        }
+        if s.active_builds > 0 { out.push(.CompleteBuild) }
+        if s.owner == .Some(.A) { out.push(.HandoffToB) }
+    }
+
+    fn step(_m: Self, s: LaunchWorld, e: LaunchMove) -> Option<LaunchWorld> {
+        let next = s
+        match e {
+            .ApproveTask => {
+                if decide(s.task_state, .Approve, Facts { kind: .Build }) == .Allow {
+                    next.task_state = advance(s.task_state, .Approve)
+                    next.task_file_changed = false
+                }
+            },
+            .EditTaskFile => {
+                next.task_file_changed = true
+            },
+            .QueuedLaunch(caller, payload, acked) => {
+                // Step 1: request key idempotency check (store.addRun)
+                let key_decision = decide_request_key(RequestKeyFacts {
+                    has_request: true,
+                    valid_key: true,
+                    found: s.key_recorded != .None,
+                    same_workflow: true,
+                    same_input: s.key_recorded == .Some(payload),
+                    same_reply_to: true,
+                })
+                match key_decision {
+                    .Reuse => {
+                        // Reusing an existing run with a mismatched payload would violate safety.
+                        if s.key_recorded != .Some(payload) { next.violated_changed_reuse = true }
+                        if caller == .A && acked { next.caller_a_acked = true }
+                    },
+                    .Conflict | .InvalidKey => {},
+                    .Create => {
+                        // Step 2: project access + launch authorization + capacity admission
+                        if !s.can_write(caller) { return .Some(next) }
+                        let start_res = decide(s.task_state, .Start, Facts { kind: .Build })
+                        let auth = launch_authorize(.BuildPr, LaunchFacts {
+                            active_duplicate: s.active_builds > 0,
+                            is_task_request: true,
+                            task_found: true,
+                            task_attempt_matches: s.task_state == .Approved || s.task_state == .Draft,
+                            task_workflow_matches: true,
+                            task_payload_matches: payload == s.task_payload && !s.task_file_changed,
+                            task_start_denied: start_res != .Allow,
+                            project_claimed: s.owner != .None,
+                        })
+                        if auth == .AllowQueued {
+                            // Also enforce agent capacity (limit = 1)
+                            if admit(false, true, s.active_builds, 1) != .Allow { return .Some(next) }
+                            if s.owner != .None && s.owner != .Some(caller) { next.violated_ownership = true }
+                            if s.active_builds >= 1 { next.violated_duplicate = true; next.violated_capacity = true }
+                            next.key_recorded = .Some(payload)
+                            next.task_state = advance(s.task_state, .Start)
+                            next.active_builds += 1
+                            next.queued_builds_created += 1
+                            if caller == .A && acked { next.caller_a_acked = true }
+                        }
+                    },
+                }
+            },
+            .DirectBuild(caller, matches_task, generated_file) => {
+                if !s.can_write(caller) { return .Some(next) }
+                let start_res = decide(s.task_state, .Start, Facts { kind: .Build })
+                let auth = launch_authorize(.BuildPr, LaunchFacts {
+                    active_duplicate: s.active_builds > 0,
+                    project_claimed: s.owner != .None,
+                    matching_task_found: matches_task,
+                    matching_task_start_denied: start_res != .Allow,
+                    generated_task_file: generated_file,
+                    has_open_build_task: s.task_state != .Done,
+                })
+                if auth is .AllowDirect | .AllowDirectChecked | .AllowWatcherFix {
+                    // Direct build must never be allowed when claimed, matching task, generated file, or open build task exists!
+                    next.violated_queue_bypass = true
+                }
+            },
+            .StartWatcher => next.watcher = .ActiveFix,
+            .FinishWatcher => next.watcher = .Done,
+            .WatcherFix(caller, same_payload, same_pr) => {
+                if !s.can_write(caller) { return .Some(next) }
+                let parent = ParentFacts {
+                    has_parent: true,
+                    parent_found: s.watcher != .Idle,
+                    same_target: true,
+                    parent_is_watcher: true,
+                    parent_running: s.watcher == .ActiveFix,
+                    step_open: s.watcher == .ActiveFix,
+                    step_is_fix: true,
+                    same_payload,
+                    same_pr,
+                }
+                let auth = launch_authorize(.BuildPr, LaunchFacts {
+                    active_duplicate: s.active_builds > 0,
+                    parent,
+                    project_claimed: s.owner != .None,
+                    has_open_build_task: s.task_state != .Done,
+                })
+                if auth == .AllowWatcherFix {
+                    if s.watcher != .ActiveFix || !same_payload || !same_pr {
+                        next.violated_watcher_scope = true
+                    }
+                    if admit(false, true, s.active_builds, 1) == .Allow {
+                        if s.active_builds >= 1 { next.violated_capacity = true }
+                        next.active_builds += 1
+                        next.watcher_fix_ran = true
+                    }
+                }
+            },
+            .CompleteBuild => {
+                next.active_builds -= 1
+            },
+            .HandoffToB => {
+                if s.owner == .Some(.A) { next.owner = .Some(.B) }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: LaunchWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_duplicate { broken.push(verify.FailureId.invariant("launch", .Custom("duplicate_work"))) }
+        if s.violated_changed_reuse { broken.push(verify.FailureId.invariant("launch", .Custom("changed_reuse"))) }
+        if s.violated_queue_bypass { broken.push(verify.FailureId.invariant("launch", .Custom("queue_bypass"))) }
+        if s.violated_watcher_scope { broken.push(verify.FailureId.invariant("launch", .Custom("watcher_scope"))) }
+        if s.violated_capacity || s.active_builds > 1 { broken.push(verify.FailureId.invariant("launch", .Custom("over_capacity"))) }
+        if s.violated_ownership { broken.push(verify.FailureId.invariant("launch", .Custom("ownership"))) }
+        // A queued task with key "task:1:1" can create at most one queued build run.
+        if s.queued_builds_created > 1 {
+            broken.push(verify.FailureId.invariant("launch", .Custom("duplicate_queued_run")))
+        }
+        if s.key_recorded != .None && s.task_state == .Draft {
+            broken.push(verify.FailureId.invariant("launch", .Custom("unapproved_key")))
+        }
+    }
+}
+
+test "launch model verifies idempotent retries, payload conflicts, queue enforcement, watcher scope and capacity" {
+    let graph = verify.spec<LaunchModel, LaunchWorld, LaunchMove>(LaunchModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_lost_ack_retry = false
+    let saw_watcher_fix = false
+    let saw_handoff_launch = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.key_recorded == .Some(.V1) && !s.caller_a_acked && s.queued_builds_created == 1 {
+                saw_lost_ack_retry = true
+            }
+            if s.watcher == .ActiveFix && s.active_builds == 1 && s.watcher_fix_ran && s.key_recorded == .None {
+                saw_watcher_fix = true
+            }
+            if s.owner == .Some(.B) && s.task_state == .Working && s.key_recorded == .Some(.V1) {
+                saw_handoff_launch = true
+            }
+        }
+    }
+    assert saw_lost_ack_retry
+    assert saw_watcher_fix
+    assert saw_handoff_launch
+}

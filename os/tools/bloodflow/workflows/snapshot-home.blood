@@ -1,0 +1,24 @@
+/// Publish one checked snapshot of bettik-os. No agent, project checkout or pull request.
+namespace workflow
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Input { project: str }
+
+@derive(std.Json)
+pub struct Output { status: str, changes: u64, head: str, tree: str }
+
+pub fn run(input: Input, mut f: flow.Flow) -> Output fails { flow.Stop } {
+    if input.project != "bettik-os" { fail flow.failed("Only bettik-os can publish the home snapshot.") }
+    f.set_title("Snapshot bettik-os")
+    let result = f.command(flow.Command {
+        name: "publish-snapshot"
+        program: "os"
+        args: ["snapshot", "--publish"]
+        timeout_seconds: 600
+    })?
+    if result.code != 0 { fail flow.failed("Snapshot stopped. ${result.stderr.trim()}") }
+    try { std.json.decode<Output>(result.stdout)? } catch {
+        _ => fail flow.failed("Check origin/main before retrying. The snapshot result could not be read.")
+    }
+}

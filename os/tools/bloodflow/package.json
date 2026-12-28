@@ -1,0 +1,12 @@
+{
+  "name": "bloodflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runs workflows written in Blood, keeps each run, and improves a workflow from corrections of its past runs.",
+  "type": "module",
+  "bin": { "bloodflow": "./src/cli.mjs" },
+  "scripts": {
+    "test": "node ../decision/build.mjs && (cd ../decision && ~/.blood/bin/blood test) && node --test --test-concurrency=2 'test/*.test.mjs'"
+  },
+  "engines": { "node": ">=22.16" }
+}

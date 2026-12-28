@@ -1,0 +1,35 @@
+/// The program around one workflow. It reads the run from stdin and writes the next thing to do to stdout.
+namespace app
+
+@derive(std.Json)
+struct Start { input: str, run: flow.Run, history: Vec<flow.Past> }
+
+/// `text` is the request of the next step, the output, or the reason, as `state` says.
+@derive(std.Json)
+struct Reply { state: str, at: u64, title: str, text: str }
+
+/// The workflow runs here, outside each `provide`, so one that asks for the clock, a file or the network does
+/// not compile.
+fn reply(text: str) -> Reply fails { std.json.Bad } {
+    let start = std.json.decode<Start>(text)?
+    let f = flow.Flow { run: start.run, history: start.history, at: 0, title: "" }
+    let input = try { std.json.decode<workflow.Input>(start.input)? } catch {
+        bad => return Reply { state: "bad_input", at: 0, title: "", text: bad.format() },
+    }
+    let (state, out) = try {
+        let output = workflow.run(input, mut f)?
+        ("done", std.json.encode<workflow.Output>(output))
+    } catch {
+        flow.Stop { request, reason } => if reason == "" { ("step", request) } else { ("failed", reason) },
+    }
+    Reply { state, at: f.at, title: f.title, text: out }
+}
+
+fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+        let out = std.json.encode(reply(bytes.to_str()?)?)
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}

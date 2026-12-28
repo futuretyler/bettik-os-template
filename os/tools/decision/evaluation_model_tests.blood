@@ -1,0 +1,112 @@
+namespace decision
+
+// A proposed fix needs a changed answer and a passing regression case from
+// an earlier version. Replacing either trial changes the available evidence.
+@derive(Copy, Eq, Hash)
+enum Example { Missing, Running, Same, Changed, Accepted, Rejected, RejectedThenMatched }
+
+@derive(Copy, Eq, Hash)
+enum Proposal { Missing, Proposed, Superseded, Shipped }
+
+@derive(Copy, Eq, Hash)
+struct Evaluation {
+    example: Example = .Missing
+    regression: Option<bool> = .None
+    proposal: Proposal = .Missing
+    retry_after_pass: bool = false
+}
+
+fn Evaluation.candidate(s: Evaluation) -> Candidate {
+    let status: Option<RunStatus> = match s.example {
+        .Missing => .None, .Running => .Some(.Running), _ => .Some(.Completed),
+    }
+    let review: Grade = match s.example {
+        .Accepted => .Pass, .Rejected | .RejectedThenMatched => .Fail, _ => .Absent,
+    }
+    // Even a matching rule cannot excuse an unchanged answer or a rejection.
+    let rule: Grade = if s.example is .Same | .RejectedThenMatched { .Pass } else { .Absent }
+    let fix = score_trial(status, false, rule, review)
+    let passed = 0u32
+    if replay_action(true, s.example == .Same, 1, if fix.passed() { 1 } else { 0 }) == .Passed { passed += 1 }
+    let regression = match s.regression {
+        .None => score_trial(.None, false, .Absent, .Absent),
+        .Some(ok) => score_trial(.Some(.Completed), false, if ok { .Pass } else { .Fail }, .Absent),
+    }
+    if replay_action(false, false, 1, if regression.passed() { 1 } else { 0 }) == .Passed { passed += 1 }
+    Candidate {
+        previous: s.proposal == .Shipped, uncovered: s.proposal != .Proposed,
+        superseded: s.proposal == .Superseded, required: 2, passed,
+    }
+}
+
+@derive(Copy)
+enum EvaluationMove { Start, Finish(bool), Judge(bool), AddRule, Regress(bool), Propose, Supersede, Approve }
+
+struct Evaluations {}
+
+impl verify.Model<Evaluation, EvaluationMove> for Evaluations {
+    fn init(_m: Self, mut out: Vec<Evaluation>) { out.push(Evaluation {}) }
+
+    fn actions(_m: Self, s: Evaluation, mut out: Vec<EvaluationMove>) {
+        if s.example != .Running { out.push(.Start) }
+        for pass in [false, true] {
+            if s.example == .Running { out.push(.Finish(pass)) }
+            if s.example == .Changed { out.push(.Judge(pass)) }
+            out.push(.Regress(pass))
+        }
+        if s.example == .Rejected { out.push(.AddRule) }
+        if s.proposal == .Missing { out.push(.Propose) }
+        if s.proposal == .Proposed { out.push(.Supersede) }
+        out.push(.Approve)
+    }
+
+    fn step(_m: Self, s: Evaluation, e: EvaluationMove) -> Option<Evaluation> {
+        let next = s
+        match e {
+            .Start => { next.example = .Running; next.retry_after_pass = s.example == .Accepted },
+            .Finish(changed) => next.example = if changed { .Changed } else { .Same },
+            .Judge(ok) => next.example = if ok { .Accepted } else { .Rejected },
+            .AddRule => next.example = .RejectedThenMatched,
+            .Regress(ok) => next.regression = .Some(ok),
+            .Propose => next.proposal = .Proposed,
+            .Supersede => next.proposal = .Superseded,
+            .Approve => if approval_for(s.candidate()) == .Eligible { next.proposal = .Shipped },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Evaluation, mut broken: Vec<verify.FailureId>) {
+        let c = s.candidate()
+        let proven = s.example == .Accepted && s.regression == .Some(true)
+        if replay_ready(c) != (proven && s.proposal != .Superseded) {
+            broken.push(verify.FailureId.invariant("replay", .Custom("wrong_evidence")))
+        }
+        let expected: Approval = match s.proposal {
+            .Missing => .MissingProposal, .Superseded => .Superseded, .Shipped => .Rollback,
+            .Proposed => if proven { .Eligible } else { .ReplayRequired },
+        }
+        if approval_for(c) != expected {
+            broken.push(verify.FailureId.invariant("approval", .Custom("wrong_eligibility")))
+        }
+    }
+}
+
+test "a new trial replaces the evidence while an approved rollback stays available" {
+    let graph = verify.spec<Evaluations, Evaluation, EvaluationMove>(Evaluations {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let retry = false
+    let rejected = false
+    let rollback = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.proposal == .Proposed && s.regression == .Some(true) {
+                if s.retry_after_pass && s.example == .Running { retry = true }
+                if s.example == .RejectedThenMatched { rejected = true }
+            }
+            if s.proposal == .Shipped && s.regression == .Some(false) { rollback = true }
+        }
+    }
+    assert retry
+    assert rejected
+    assert rollback
+}

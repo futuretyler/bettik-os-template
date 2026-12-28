@@ -1,0 +1,9 @@
+// Only stdin and stdout: the compiler refuses a workflow that asks for a file, the clock, a process or the network.
+// After an update of the Blood compiler, run `blood pkg lock` in this folder.
+Package {
+    name: "app"
+    src: "."
+    entry: "app.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "regex", source: .Blood }]
+}

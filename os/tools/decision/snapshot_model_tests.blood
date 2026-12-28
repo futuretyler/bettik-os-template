@@ -1,0 +1,144 @@
+namespace decision
+
+// Bounded state-space model checking for snapshot publication:
+// initial bootstrap, normal publish, lost push confirmation + retry via saved pending commit,
+// independent remote edits (must never be overwritten), unchanged fast-path, and unapproved runs.
+
+@derive(Copy, Eq, Hash)
+enum SnapCommit { Base, Snap1, Snap2, Foreign }
+
+@derive(Copy, Eq, Hash)
+enum SnapTree { T0, T1, T2, ForeignTree }
+
+@derive(Copy, Eq, Hash)
+struct SnapshotWorld {
+    // Current local working tree
+    local_tree: SnapTree = .T0
+    // True private GitHub origin/main tip and its tree
+    remote_head: SnapCommit = .Base
+    remote_tree: SnapTree = .T0
+    // Persisted snapshot-head.json state
+    saved_head: Option<SnapCommit> = .None
+    saved_tree: Option<SnapTree> = .None
+    saved_pending: Option<SnapCommit> = .None
+    // Whether workflow run is approved and active
+    run_approved: bool = true
+    // Safety violation flags
+    violated_overwrite_foreign: bool = false
+    violated_unapproved_publish: bool = false
+    violated_dup_unchanged_commit: bool = false
+}
+
+@derive(Copy)
+enum SnapshotMove {
+    EditLocal,
+    ToggleApproval,
+    ForeignRemotePush,
+    // Attempt publish; bool = lose confirmation after remote push succeeds
+    PublishAttempt(bool),
+}
+
+struct SnapshotModel {}
+
+impl verify.Model<SnapshotWorld, SnapshotMove> for SnapshotModel {
+    fn init(_m: Self, mut out: Vec<SnapshotWorld>) {
+        out.push(SnapshotWorld { local_tree: .T1 })
+        out.push(SnapshotWorld { local_tree: .T1, remote_head: .Foreign, remote_tree: .ForeignTree })
+    }
+
+    fn actions(_m: Self, s: SnapshotWorld, mut out: Vec<SnapshotMove>) {
+        if s.local_tree == .T1 { out.push(.EditLocal) }
+        out.push(.ToggleApproval)
+        if s.remote_head != .Foreign { out.push(.ForeignRemotePush) }
+        out.push(.PublishAttempt(false))
+        out.push(.PublishAttempt(true))
+    }
+
+    fn step(_m: Self, s: SnapshotWorld, e: SnapshotMove) -> Option<SnapshotWorld> {
+        let next = s
+        match e {
+            .EditLocal => next.local_tree = .T2,
+            .ToggleApproval => next.run_approved = !s.run_approved,
+            .ForeignRemotePush => {
+                next.remote_head = .Foreign
+                next.remote_tree = .ForeignTree
+            },
+            .PublishAttempt(lose_confirm) => {
+                let auth = snapshot_run_authorized(SnapshotRunFacts {
+                    has_run_env: true, is_first_step: true, run_found: true, is_snapshot_workflow: true,
+                    is_running: true, is_live_run: true, step_open: true, description_matches: true,
+                    target_is_home: true, is_active_approved_version: s.run_approved, request_matches: true,
+                })
+                if auth != .Allow { return .Some(next) }
+
+                let fast = snapshot_fast_path(
+                    true,
+                    s.saved_head != .None,
+                    s.saved_tree == .Some(s.local_tree),
+                    s.saved_head == .Some(s.remote_head),
+                )
+                if fast == .SkipFetchUnchanged { return .Some(next) }
+
+                let has_changes = s.remote_tree != s.local_tree
+                let base_ok = snapshot_base_check(
+                    s.saved_head != .None,
+                    s.saved_head == .Some(s.remote_head),
+                    s.saved_pending == .Some(s.remote_head),
+                    s.remote_tree == .T0,
+                ) == .Allow
+                match snapshot_publish_action(true, has_changes, base_ok) {
+                    .RecordUnchanged => {
+                        next.saved_head = .Some(s.remote_head)
+                        next.saved_tree = .Some(s.local_tree)
+                        next.saved_pending = .None
+                    },
+                    .Publish => {
+                        if !s.run_approved { next.violated_unapproved_publish = true }
+                        if s.remote_head == .Foreign { next.violated_overwrite_foreign = true }
+                        if !has_changes { next.violated_dup_unchanged_commit = true }
+                        let new_commit = if s.local_tree == .T1 { SnapCommit.Snap1 } else { SnapCommit.Snap2 }
+                        // Remember pending before pushing
+                        next.saved_head = .Some(s.remote_head)
+                        next.saved_tree = .None
+                        next.saved_pending = .Some(new_commit)
+                        // Remote push succeeds
+                        next.remote_head = new_commit
+                        next.remote_tree = s.local_tree
+                        if !lose_confirm && verify_push(next.remote_head == new_commit) == .Confirmed {
+                            next.saved_head = .Some(new_commit)
+                            next.saved_tree = .Some(s.local_tree)
+                            next.saved_pending = .None
+                        }
+                    },
+                    .DenyDiverged | .PreviewUnchanged | .PreviewReady => {},
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: SnapshotWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_overwrite_foreign { broken.push(verify.FailureId.invariant("snapshot", .Custom("overwrite_foreign"))) }
+        if s.violated_unapproved_publish { broken.push(verify.FailureId.invariant("snapshot", .Custom("unapproved_publish"))) }
+        if s.violated_dup_unchanged_commit { broken.push(verify.FailureId.invariant("snapshot", .Custom("dup_unchanged"))) }
+    }
+}
+
+test "snapshot model verifies pending-push crash recovery, divergence protection and approval gate" {
+    let graph = verify.spec<SnapshotModel, SnapshotWorld, SnapshotMove>(SnapshotModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_lost_confirm_recovered = false
+    let saw_foreign_preserved = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.remote_head == .Snap1 && s.saved_head == .Some(.Base) && s.saved_pending == .Some(.Snap1) {
+                saw_lost_confirm_recovered = true
+            }
+            if s.remote_head == .Foreign && s.local_tree == .T2 {
+                saw_foreign_preserved = true
+            }
+        }
+    }
+    assert saw_lost_confirm_recovered
+    assert saw_foreign_preserved
+}

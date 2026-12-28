@@ -1,0 +1,102 @@
+namespace decision
+
+// A push leaves a review for the old commit. Recording the new build fixes the
+// head mismatch, but the new commit still has no review.
+@derive(Copy, Eq, Hash)
+enum Head { New, Reviewed, Moved, Rebuilt, Rechecked }
+
+@derive(Copy, Eq, Hash)
+enum Merge { Open, PendingCommit, Confirmed }
+
+@derive(Copy, Eq, Hash)
+struct BuildCase {
+    state: State = .Draft
+    approved: bool = false
+    revised: bool = false
+    retried: bool = false
+    blocked: bool = false
+    waiting: bool = false
+    paused: bool = false
+    head: Head = .New
+    merge: Merge = .Open
+}
+
+fn BuildCase.facts(s: BuildCase) -> Facts {
+    Facts {
+        kind: .Build, blocked: s.blocked, waiting: s.waiting, paused: s.paused,
+        merged: s.merge != .Open, has_merge: s.merge == .Confirmed, same_head: s.head != .Moved,
+        reviewed: s.head == .Reviewed || s.head == .Moved || s.head == .Rechecked,
+    }
+}
+
+@derive(Copy)
+enum Event { Task(Action), TogglePause, ParentDone, NextHead, Merge }
+
+struct Builds {}
+
+impl verify.Model<BuildCase, Event> for Builds {
+    fn init(_m: Self, mut out: Vec<BuildCase>) { out.push(BuildCase {}) }
+
+    fn actions(_m: Self, s: BuildCase, mut out: Vec<Event>) {
+        for action in [Action.Approve, .Revise, .Depend, .Block, .Unblock, .Start, .Retry, .Succeed, .Fail, .Finish] {
+            if decide(s.state, action, s.facts()) == .Allow { out.push(.Task(action)) }
+        }
+        if s.state == .Draft || s.state == .Approved { out.push(.TogglePause) }
+        if s.waiting { out.push(.ParentDone) }
+        if s.state == .Review {
+            if s.merge == .Open && s.head != .Rechecked { out.push(.NextHead) }
+            if s.merge != .Confirmed { out.push(.Merge) }
+        }
+    }
+
+    fn step(_m: Self, s: BuildCase, e: Event) -> Option<BuildCase> {
+        let next = s
+        match e {
+            .Task(a) => {
+                next.state = advance(s.state, a)
+                if a == .Approve { next.approved = true }
+                if a == .Revise { next.approved = false; next.revised = s.revised || s.approved }
+                if a == .Retry { next.retried = true }
+                if a == .Depend { next.waiting = true }
+                if a == .Block || a == .Unblock { next.blocked = a == .Block }
+            },
+            .TogglePause => next.paused = !s.paused,
+            .ParentDone => next.waiting = false,
+            .Merge => next.merge = if s.merge == .Open { .PendingCommit } else { .Confirmed },
+            .NextHead => next.head = match s.head {
+                .New => .Reviewed, .Reviewed => .Moved, .Moved => .Rebuilt, .Rebuilt | .Rechecked => .Rechecked,
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: BuildCase, mut broken: Vec<verify.FailureId>) {
+        if s.state != .Draft && !s.approved {
+            broken.push(verify.FailureId.invariant("approval", .Custom("missing_approval")))
+        }
+        if s.state == .Working && (s.waiting || s.blocked || s.paused) {
+            broken.push(verify.FailureId.invariant("start", .Custom("blocked_start")))
+        }
+        if s.state == .Done && (s.merge != .Confirmed || (s.head != .Reviewed && s.head != .Rechecked)) {
+            broken.push(verify.FailureId.invariant("finish", .Custom("unreviewed_merge")))
+        }
+    }
+}
+
+test "a revised and retried build can finish only with a review of the merged commit" {
+    let graph = verify.spec<Builds, BuildCase, Event>(Builds {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let waiting = false
+    let stale = false
+    let finished = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.state == .Approved && s.waiting && !s.blocked && !s.paused { waiting = true }
+            if s.state == .Review && s.head == .Rebuilt && s.merge == .Confirmed { stale = true }
+            if s.state == .Done && s.head == .Rechecked && s.revised && s.retried { finished = true }
+        }
+    }
+    assert waiting
+    assert stale
+    assert finished
+}

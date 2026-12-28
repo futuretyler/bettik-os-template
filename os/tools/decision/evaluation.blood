@@ -1,0 +1,95 @@
+namespace decision
+
+// Later versions keep every regression case protected by an earlier approval.
+fn include_case(linked: bool, protected_case: bool) -> bool { linked || protected_case }
+
+fn control_limit(sources: u32) -> u32 { if sources == 0 { 0 } else { 5 } }
+
+@derive(Copy, Eq)
+enum ExpectationAction { AlreadyPasses, Create, Replace, NeedReason, NoRule }
+
+fn expectation_action(matches_original: bool, existing: bool, reason: bool) -> ExpectationAction {
+    if matches_original { return .AlreadyPasses }
+    if existing { return if reason { .Replace } else { .NeedReason } }
+    if reason { .NoRule } else { .Create }
+}
+
+@derive(Copy, Eq)
+enum Grade { Absent, Pass, Fail }
+
+@derive(Copy, Eq)
+enum Score { Missing, Incomplete, Unjudged, Unchanged, AutomaticPass, AutomaticFail, ReviewPass, ReviewFail }
+
+fn Score.passed(s: Score) -> bool { s is .Unchanged | .AutomaticPass | .ReviewPass }
+
+// A later assertion can expose a regression, but cannot erase a rejection.
+// Unchanged controls are evidence only when their replay completed.
+fn score_trial(status: Option<RunStatus>, unchanged_control: bool, automatic: Grade, review: Grade) -> Score {
+    if status == .None { return .Missing }
+    if status != .Some(.Completed) { return .Incomplete }
+    if unchanged_control { return .Unchanged }
+    if review == .Fail { return .ReviewFail }
+    match automatic {
+        .Pass => .AutomaticPass,
+        .Fail => .AutomaticFail,
+        .Absent => if review == .Pass { .ReviewPass } else { .Unjudged },
+    }
+}
+
+@derive(Copy, Eq)
+enum ReplayAction { Control, Passed, Blocked }
+
+// A correction with no classified cases cannot fall back to being a control.
+// A protected case keeps its requirements even on a later, unrelated release.
+fn replay_action(corrected: bool, same: bool, checks: u32, passed: u32) -> ReplayAction {
+    if checks == 0 && !corrected { return .Control }
+    if !same && checks > 0 && checks == passed { .Passed } else { .Blocked }
+}
+
+@derive(Copy, Eq)
+enum Selection { Missing, Automatic, Reviewed, Open }
+
+@derive(Copy, Eq)
+enum Judgment { Incomplete, Stale, Unchanged, SelectCase, Automatic, AlreadyJudged, Record }
+
+fn judge_trial(status: Option<RunStatus>, latest: bool, same: bool, selected: Selection) -> Judgment {
+    if status != .Some(.Completed) { return .Incomplete }
+    if !latest { return .Stale }
+    if same { return .Unchanged }
+    match selected {
+        .Missing => .SelectCase,
+        .Automatic => .Automatic,
+        .Reviewed => .AlreadyJudged,
+        .Open => .Record,
+    }
+}
+
+// Count required sources, including those without a trial. Each source
+// contributes at most one pass, for its most recently started trial.
+@derive(Copy)
+struct Candidate {
+    previous: bool = false
+    unclassified: bool = false
+    superseded: bool = false
+    uncovered: bool = false
+    required: u32 = 0
+    passed: u32 = 0
+}
+
+fn replay_ready(c: Candidate) -> bool {
+    !c.unclassified && !c.superseded && c.required > 0 && c.required == c.passed
+}
+
+@derive(Copy, Eq)
+enum Approval { Rollback, NoCases, Eligible, Classify, Superseded, MissingProposal, ReplayRequired }
+
+// Eligibility never activates a workflow. Only a prior explicit approval
+// permits rollback without evaluating a new candidate.
+fn approval_for(c: Candidate) -> Approval {
+    if c.previous { return .Rollback }
+    if c.unclassified { return .Classify }
+    if c.superseded { return .Superseded }
+    if c.uncovered { return .MissingProposal }
+    if c.required == 0 { return .NoCases }
+    if replay_ready(c) { .Eligible } else { .ReplayRequired }
+}

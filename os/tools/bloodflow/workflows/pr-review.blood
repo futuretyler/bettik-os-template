@@ -1,0 +1,104 @@
+/// Reviews one pull request. An agent reads the change, and code gives the verdict and writes the report. The run changes
+/// nothing on GitHub, except one comment when a person agrees to it.
+namespace workflow
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+pub struct Input {
+    project: str
+    pr: u64
+    /// What the change must do, when the text of the pull request does not say it.
+    task: str = ""
+    /// What the review must look at first.
+    focus: str = ""
+    /// Review all commits, also the ones that an earlier review covers.
+    full: bool = false
+    /// Ask a person to put the review on the pull request as a comment.
+    post: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Output { verdict: review.Verdict, head: str, summary: str, blockers: u64, should_fix: u64, report_path: str, posted: bool }
+
+/// What the next review of the same pull request needs.
+@derive(std.Json)
+struct Last { head: str, report_path: str, findings: str }
+
+@derive(std.Json)
+struct Row { number: u64, title: str, files: Vec<Path> }
+
+@derive(std.Json)
+struct Path { path: str }
+
+pub fn run(input: Input, mut f: flow.Flow) -> Output fails { flow.Stop } {
+    f.set_title("Review ${input.project}#${input.pr}")
+    try { work(input, mut f)? } catch {
+        project.Blocked { reason } => fail project.give_up(mut f, "REVIEW FAILED | ${input.project}#${input.pr}", reason)?,
+        _ => ?
+    }
+}
+
+fn work(input: Input, mut f: flow.Flow) -> Output fails { flow.Stop, project.Blocked } {
+    let it = project.read(mut f, input.project)?
+    let pull = project.pull(mut f, "read-pull", it, input.pr)?
+    if pull.state != .Open { fail project.Blocked { reason: "The pull request is ${project.wire(pull.state)}." } }
+    f.set_title("Review ${it.name}#${pull.number}: ${pull.title}")
+    project.fetch(mut f, "fetch", it, pull.base, pull.head)?
+
+    let history = if it.name.contains(":") { "${it.folder}/reports/${it.name.split(":")[1]}" } else { "${it.folder}/reports" }
+    let memory = "${history}/pr-${pull.number}-last-review.json"
+    let last = f.command(flow.Command { name: "read-last-review", program: "/bin/cat", args: [memory.clone()], read_only: true })?
+    let range = ""
+    let earlier = ""
+    if (try std.json.decode<Last>(last.stdout)) is .Ok(before) {
+        earlier = before.findings.clone()
+        if !input.full && before.head != pull.head {
+            // After a rebase the last reviewed commit is not in the history, and then the whole change is new.
+            let follows = f.command(flow.Command { name: "compare-commits", program: "git", args: ["-C", it.checkout.clone(), "merge-base", "--is-ancestor", before.head.clone(), pull.head.clone()], read_only: true })?
+            if follows.code == 0 { range = "${before.head}..${pull.head}" }
+        }
+    }
+    let list = project.output(mut f, flow.Command { name: "list-open-pulls", program: "os", args: ["gh", it.name.clone(), "pr", "list", "--state", "open", "--limit", "25", "--json", "number,title,files"], read_only: true })?
+    let rows = try { std.json.decode<Vec<Row>>(list)? } catch { bad => fail project.Blocked { reason: "The list of pull requests cannot be read: ${bad.format()}" } }
+
+    let done = review.of(mut f, "review", it, review.Request { pull: pull.clone(), range: range.clone(), task: input.task.clone(), focus: input.focus.clone(), earlier, others: others(pull, rows) })?
+    let after = project.pull(mut f, "read-pull-again", it, pull.number)?
+    let text = review.report(done, pull.head, range)
+    let path = project.report_path(f, it, "review", "${pull.number} ${pull.title}")
+    f.write("write-report", path, "# Review: ${it.name}#${pull.number} ${pull.title}\n\n- Pull request: ${pull.url}\n- Run: `${f.run.id}`\n- Session: `${done.session}`\n\n${text}\n")?
+    if done.verdict != .Incomplete {
+        f.write("save-last-review", memory, std.json.encode(Last { head: pull.head.clone(), report_path: path.clone(), findings: review.listed(done.review, [.Blocker, .ShouldFix]) }))?
+    }
+
+    let blockers = review.count(done.review, .Blocker)
+    let should_fix = review.count(done.review, .ShouldFix)
+    let lines: Vec<str> = ["REVIEW READY | ${it.name}#${pull.number} | ${review.words(done.verdict)}", pull.url.clone(), done.review.summary.trim()]
+    lines.push("Blockers: ${blockers}. Should fix: ${should_fix}. Follow-ups: ${review.count(done.review, .FollowUp)}. Nits: ${review.count(done.review, .Nit)}.")
+    if after.head != pull.head { lines.push("The pull request has a new commit since the review: ${after.head}. The review is about ${pull.head}.") }
+    lines.push("Report: ${path}")
+    let _ = f.message("tell-caller", std.text.join(lines, "\n"))?
+
+    let posted = input.post && post(mut f, it, pull, project.quiet(text))?
+    Output { verdict: done.verdict, head: pull.head.clone(), summary: done.review.summary.clone(), blockers, should_fix, report_path: path, posted }
+}
+
+/// Puts the review on the pull request, when a person agrees and the reviewed commit is still the last one.
+fn post(mut f: flow.Flow, it: project.Project, pull: project.Pull, text: str) -> bool fails { flow.Stop, project.Blocked } {
+    let answer = project.ask(mut f, "agree-to-post", it, "Put this review on ${pull.url} as a comment? Answer yes, or something else for no.\n\n${text}")?
+    if std.text.lower(answer) != "yes" { return false }
+    let now = project.pull(mut f, "read-pull-before-post", it, pull.number)?
+    if now.state != .Open || now.head != pull.head { fail project.Blocked { reason: "The review was not posted: the pull request changed after the review." } }
+    let _ = project.output(mut f, flow.Command { name: "post-review", program: "os", args: ["comment", it.name.clone(), "${pull.number}", "<!-- pr-review ${f.run.id} -->"], stdin: text.clone() })?
+    true
+}
+
+/// The other open pull requests that change a file of this one.
+fn others(pull: project.Pull, rows: Vec<Row>) -> Vec<str> {
+    let found: Vec<str> = []
+    for row in rows {
+        let same = row.files.map({ file => file.path.clone() }).filter { path => pull.files.contains(path) }
+        if row.number != pull.number && !same.is_empty() { found.push("#${row.number} ${row.title}: ${std.text.join(same.slice(0, std.num.min(same.len(), 10)), ", ")}") }
+    }
+    found
+}

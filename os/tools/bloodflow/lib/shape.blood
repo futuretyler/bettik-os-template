@@ -1,0 +1,72 @@
+namespace flow
+
+/// The JSON Schema of a type. An agent must answer in this shape, and the workflow reads the same type.
+/// A `///` text on a field is the description that the agent sees. A type can use str, bool, i64, u64, f64, Vec,
+/// Option, structs, and enums whose variants have no fields.
+///
+/// Put no `@std.Json` rename on a struct here. The deriver cannot see it, so the schema would ask for the Blood name and
+/// the decoder would want the other one. A rename on an enum is safe, because the schema holds each encoded name.
+@deriver(flow.derive_shape, uses: [std.text.concat, std.json.encode, flow.described])
+pub trait Shape {
+    fn schema() -> str
+}
+
+impl Shape for str { fn schema() -> str { "{\"type\":\"string\"}" } }
+impl Shape for bool { fn schema() -> str { "{\"type\":\"boolean\"}" } }
+impl Shape for i64 { fn schema() -> str { "{\"type\":\"integer\"}" } }
+impl Shape for u64 { fn schema() -> str { "{\"type\":\"integer\",\"minimum\":0}" } }
+impl Shape for f64 { fn schema() -> str { "{\"type\":\"number\"}" } }
+impl<T: Shape> Shape for Vec<T> {
+    fn schema() -> str { "{\"type\":\"array\",\"items\":${Shape.schema<T>()}}" }
+}
+impl<T: Shape> Shape for Option<T> {
+    fn schema() -> str { "{\"anyOf\":[${Shape.schema<T>()},{\"type\":\"null\"}]}" }
+}
+
+pub fn described(doc: str, schema: str) -> str {
+    if doc == "" { schema.clone() } else { "{\"description\":${std.json.encode(doc)},${schema[1..]}" }
+}
+
+pub fn derive_shape(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let concat = std.meta.declared_use(s, "std.text.concat")?
+        let encode = std.meta.declared_use(s, "std.json.encode")?
+        let describe = std.meta.declared_use(s, "flow.described")?
+        let body = match std.meta.def_info(s, s.target).shape {
+            .Struct { linear: _, fields } => {
+                let text = std.meta.str_lit(mut b, "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{")
+                let names = ""
+                for f in fields {
+                    let comma = if names == "" { "" } else { "," }
+                    let key = std.meta.str_lit(mut b, "${comma}\"${f.name}\":")
+                    let doc = std.meta.str_lit(mut b, f.doc.trim())
+                    let inner = std.meta.trait_call_typed(mut b, s.trait_def, "schema", [f.ty], [])
+                    text = quote { $(concat)($(concat)($text, $key), $(describe)($doc, $inner)) }
+                    names = "${names}${comma}\"${f.name}\""
+                }
+                let tail = std.meta.str_lit(mut b, "},\"required\":[${names}]}")
+                quote { $(concat)($text, $tail) }
+            },
+            .Enum { linear: _, variants } => {
+                let text = std.meta.str_lit(mut b, "{\"type\":\"string\",\"enum\":[")
+                let first = true
+                for v in variants {
+                    if v.fields.len() > 0 {
+                        fail std.meta.Refused { field: v.name.clone(), reason: "an agent answers an enum with a plain name: give this variant no fields" }
+                    }
+                    let comma = std.meta.str_lit(mut b, if first { "" } else { "," })
+                    first = false
+                    let unit = std.meta.enum_unit(mut b, s.target, v.name)
+                    text = quote { $(concat)($(concat)($text, $comma), $(encode)($unit)) }
+                }
+                let tail = std.meta.str_lit(mut b, "]}")
+                quote { $(concat)($text, $tail) }
+            },
+            _ => fail std.meta.Refused { field: "", reason: "Shape needs a struct or an enum" },
+        }
+        std.meta.emit_one(b, "schema", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

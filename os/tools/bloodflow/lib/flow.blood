@@ -1,0 +1,152 @@
+/// The steps that a workflow can ask bloodflow for.
+///
+/// A workflow is one function that reads from top to bottom. bloodflow runs it from the start each time: a step
+/// that has a recorded result returns that result, and the first step with no result stops the function. bloodflow
+/// does that step, records the result and runs the function again. So a workflow has no effects of its own.
+namespace flow
+
+/// Runs one program. A program that ends with a code other than 0 is a result, not a failure of the run.
+@derive(std.Json)
+pub struct Command {
+    name: str
+    program: str
+    args: Vec<str> = []
+    stdin: str = ""
+    /// The folder that the program starts in. Empty: the home folder.
+    directory: str = ""
+    /// After this time bloodflow stops the program, and the code is 124.
+    timeout_seconds: u64 = 60
+    /// An interrupted run may repeat this command. A trial always needs its saved result.
+    read_only: bool = false
+}
+
+/// The output is text: each byte that is not UTF-8 becomes `�`.
+@derive(std.Json)
+pub struct Ran { code: i64, stdout: str, stderr: str }
+
+/// Gives one prompt to an agent. The config of bloodflow says which client runs the agent.
+@derive(std.Json)
+pub struct Agent {
+    name: str
+    /// The key of the client in the config. A role with no client of its own uses the client `default`.
+    role: str = "default"
+    title: str
+    prompt: str
+    /// The folder that the agent works in. Empty: the home folder, or the folder that the options of the client name.
+    directory: str = ""
+    /// A Git revision, such as `origin/main`. The agent then works in a new worktree of `directory` from it.
+    revision: str = ""
+    /// The `session` of an earlier answer. The agent then continues that session.
+    session: str = ""
+    /// After this time bloodflow stops the client, and the answer is `.Failed` with no session.
+    timeout_minutes: u64 = 60
+    /// The prompt forbids edits. A fresh trial also requires a restricted client.
+    read_only: bool = false
+}
+
+/// What an agent step gives back. An agent that fails is a result, not a failure of the run.
+pub enum Answer<T> {
+    Done { value: T, session: str, model: str }
+    Failed { reason: str, session: str, model: str }
+}
+
+@derive(std.Json)
+pub struct Sent { sent: bool, detail: str }
+
+/// Why a workflow function stopped before its end. Pass it on with `?`.
+pub struct Stop { request: str, reason: str }
+
+@derive(std.Json)
+pub struct Run {
+    id: str
+    started_at: str
+    /// The address for the messages. Empty: the caller gave none.
+    reply_to: str
+}
+
+@derive(std.Json)
+pub struct Past { request: str, result: str }
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum Request {
+    Command { @std.Json(flatten) it: Command }
+    Agent { @std.Json(flatten) it: Agent, schema: str }
+    Write { name: str, path: str, text: str }
+    Message { name: str, text: str }
+    Ask { name: str, question: str }
+    Sleep { name: str, seconds: u64 }
+}
+
+@derive(std.Json)
+struct AgentResult { answer: str, error: str, session: str, model: str }
+
+@derive(std.Json)
+struct AskResult { answer: str }
+
+pub struct Flow { run: Run, history: Vec<Past>, at: u64, title: str }
+
+/// The title of the run in lists.
+pub fn Flow.set_title(mut f: Flow, title: str) { f.title = title.clone() }
+
+pub fn Flow.command(mut f: Flow, step: Command) -> Ran fails { Stop } {
+    let text = f.next(.Command { it: step.clone() })?
+    read<Ran>(step.name, text)?
+}
+
+/// The type of the answer is also its JSON Schema: `f.agent<Review>(..)` with `@derive(flow.Shape, std.Json)`.
+pub fn Flow.agent<T: Shape + std.Json>(mut f: Flow, step: Agent) -> Answer<T> fails { Stop } {
+    let text = f.next(.Agent { it: step.clone(), schema: Shape.schema<T>() })?
+    let result = read<AgentResult>(step.name, text)?
+    if result.error != "" {
+        return .Failed { reason: result.error, session: result.session, model: result.model }
+    }
+    try {
+        let value = std.json.decode<T>(result.answer)?
+        .Done { value, session: result.session, model: result.model }
+    } catch {
+        bad => .Failed { reason: "The answer does not have the expected shape: ${bad.format()}", session: result.session, model: result.model },
+    }
+}
+
+/// Writes a text file, and makes its folder. It replaces a file that is there. A path that is not absolute starts at
+/// the home folder.
+pub fn Flow.write(mut f: Flow, name: str, path: str, text: str) fails { Stop } {
+    let _ = f.next(.Write { name: name.clone(), path: path.clone(), text: text.clone() })?
+}
+
+/// Sends a text to the caller of the run. The caller gives its address when it starts the run. With no address, or no
+/// client for messages, nothing is sent: `sent` is false, and `detail` says why.
+pub fn Flow.message(mut f: Flow, name: str, text: str) -> Sent fails { Stop } {
+    let result = f.next(.Message { name: name.clone(), text: text.clone() })?
+    read<Sent>(name, result)?
+}
+
+/// Asks a person a question. The run waits for the answer.
+pub fn Flow.ask(mut f: Flow, name: str, question: str) -> str fails { Stop } {
+    let result = f.next(.Ask { name: name.clone(), question: question.clone() })?
+    read<AskResult>(name, result)?.answer
+}
+
+pub fn Flow.sleep(mut f: Flow, name: str, seconds: u64) fails { Stop } {
+    let _ = f.next(.Sleep { name: name.clone(), seconds })?
+}
+
+/// Ends the run as failed: `fail flow.failed("..")`.
+pub fn failed(reason: str) -> Stop { Stop { request: "", reason: reason.clone() } }
+
+fn Flow.next(mut f: Flow, request: Request) -> str fails { Stop } {
+    let text = std.json.encode(request)
+    if f.at < f.history.len() && f.history[f.at].request == text {
+        let result = f.history[f.at].result.clone()
+        f.at = f.at + 1
+        return result
+    }
+    fail Stop { request: text, reason: "" }
+}
+
+fn read<T: std.Json>(name: str, text: str) -> T fails { Stop } {
+    try { std.json.decode<T>(text)? } catch {
+        bad => fail failed("The recorded result of the step ${name} cannot be read: ${bad.format()}"),
+    }
+}

@@ -1,0 +1,462 @@
+namespace decision
+
+// Model 1: Workflow outcome classification across task settlement and retry.
+// Proves that an unsuccessful outcome can never advance a task to Review or Done.
+@derive(Copy, Eq, Hash)
+enum OutcomeSample {
+    None,
+    ReviewPass, ReviewFlag, ReviewBlocked,
+    DeployVerified, DeployFailed, DeployNotVerified,
+    PrApprove, PrRequestChanges, PrIncomplete,
+    WatchMerged, WatchClosed, WatchExpired,
+    Empty,
+}
+
+fn OutcomeSample.to_outcome(s: OutcomeSample) -> Outcome {
+    match s {
+        .None | .Empty => Outcome {},
+        .ReviewPass => Outcome { status: .Pass },
+        .ReviewFlag => Outcome { status: .Flag },
+        .ReviewBlocked => Outcome { status: .Blocked },
+        .DeployVerified => Outcome { verdict: .Verified },
+        .DeployFailed => Outcome { verdict: .Failed },
+        .DeployNotVerified => Outcome { verdict: .NotVerified },
+        .PrApprove => Outcome { verdict: .Approve },
+        .PrRequestChanges => Outcome { verdict: .RequestChanges },
+        .PrIncomplete => Outcome { verdict: .Incomplete },
+        .WatchMerged => Outcome { state: .Merged },
+        .WatchClosed => Outcome { state: .Closed },
+        .WatchExpired => Outcome { state: .Expired },
+    }
+}
+
+fn expected_accept(workflow: Workflow, run_status: RunStatus, sample: OutcomeSample) -> bool {
+    if run_status != .Completed { return false }
+    match workflow {
+        .ReviewTask => sample == .ReviewPass,
+        .VerifyDeploy => sample == .DeployVerified,
+        .PrReview => sample == .PrApprove,
+        .PrWatch => sample == .WatchMerged,
+        .BuildPr | .Other => true,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+struct OutcomeCase {
+    workflow: Workflow
+    state: State = .Approved
+    last_status: Option<RunStatus> = .None
+    last_sample: OutcomeSample = .None
+    retried: bool = false
+}
+
+@derive(Copy)
+enum OutcomeMove { Start, Settle(RunStatus, OutcomeSample), Retry, Finish }
+
+struct OutcomeSettlements {}
+
+impl verify.Model<OutcomeCase, OutcomeMove> for OutcomeSettlements {
+    fn init(_m: Self, mut out: Vec<OutcomeCase>) {
+        for workflow in [Workflow.ReviewTask, .VerifyDeploy, .PrReview, .PrWatch, .Other] {
+            out.push(OutcomeCase { workflow })
+        }
+    }
+
+    fn actions(_m: Self, s: OutcomeCase, mut out: Vec<OutcomeMove>) {
+        let facts = Facts { kind: .Workflow }
+        if decide(s.state, .Start, facts) == .Allow { out.push(.Start) }
+        if s.state == .Working {
+            // Exercise failed runs and both matching and mismatched completed outputs.
+            out.push(.Settle(.Failed, .ReviewPass))
+            out.push(.Settle(.Failed, .PrApprove))
+            for sample in [
+                OutcomeSample.ReviewPass, .ReviewFlag, .ReviewBlocked,
+                .DeployVerified, .DeployFailed, .DeployNotVerified,
+                .PrApprove, .PrRequestChanges, .PrIncomplete,
+                .WatchMerged, .WatchClosed, .WatchExpired,
+                .Empty,
+            ] {
+                out.push(.Settle(.Completed, sample))
+            }
+        }
+        if decide(s.state, .Retry, facts) == .Allow { out.push(.Retry) }
+        if decide(s.state, .Finish, facts) == .Allow { out.push(.Finish) }
+    }
+
+    fn step(_m: Self, s: OutcomeCase, e: OutcomeMove) -> Option<OutcomeCase> {
+        let next = s
+        let facts = Facts { kind: .Workflow }
+        match e {
+            .Start => if decide(s.state, .Start, facts) == .Allow { next.state = advance(s.state, .Start) },
+            .Settle(run_status, sample) => {
+                let action = settlement_action(s.workflow, run_status, sample.to_outcome())
+                if decide(s.state, action, facts) == .Allow {
+                    next.state = advance(s.state, action)
+                    next.last_status = .Some(run_status)
+                    next.last_sample = sample
+                }
+            },
+            .Retry => if decide(s.state, .Retry, facts) == .Allow {
+                next.state = advance(s.state, .Retry)
+                next.retried = true
+            },
+            .Finish => if decide(s.state, .Finish, facts) == .Allow { next.state = advance(s.state, .Finish) },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: OutcomeCase, mut broken: Vec<verify.FailureId>) {
+        if s.state is .Review | .Done {
+            let .Some(run_status) = s.last_status else {
+                broken.push(verify.FailureId.invariant("outcome", .Custom("advanced_without_run")))
+                return
+            }
+            if !expected_accept(s.workflow, run_status, s.last_sample) {
+                broken.push(verify.FailureId.invariant("outcome", .Custom("unsuccessful_outcome_advanced")))
+            }
+        }
+        if s.state == .Failed {
+            if s.last_status is .Some(run_status) && expected_accept(s.workflow, run_status, s.last_sample) {
+                broken.push(verify.FailureId.invariant("outcome", .Custom("accepted_outcome_failed")))
+            }
+        }
+    }
+}
+
+test "an unsuccessful workflow outcome never advances a task and retries can recover" {
+    let graph = verify.spec<OutcomeSettlements, OutcomeCase, OutcomeMove>(OutcomeSettlements {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let review_recovered = false
+    let deploy_recovered = false
+    let pr_review_recovered = false
+    let watch_recovered = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.state == .Done && s.retried {
+                if s.workflow == .ReviewTask { review_recovered = true }
+                if s.workflow == .VerifyDeploy { deploy_recovered = true }
+                if s.workflow == .PrReview { pr_review_recovered = true }
+                if s.workflow == .PrWatch { watch_recovered = true }
+            }
+        }
+    }
+    assert review_recovered
+    assert deploy_recovered
+    assert pr_review_recovered
+    assert watch_recovered
+}
+
+// Model 2: PR review validity, replacement commits, stale approvals, retries, merges
+// and dependent task release across original and corrective builds.
+@derive(Copy, Eq, Hash)
+enum Commit { C1, C2, C3 }
+
+@derive(Copy, Eq, Hash)
+enum CommitVerdict { None, Approved, Rejected }
+
+@derive(Copy, Eq, Hash)
+enum MergePhase { Open, PendingCommit, Confirmed }
+
+@derive(Copy, Eq, Hash)
+struct ReviewWorld {
+    // False: original build produces C1 (built-in review). True: corrective build produces C2 (no built-in review).
+    corrective_task: bool = false
+    build_state: State = .Approved
+    build_head: Option<Commit> = .None
+    task_head: Option<Commit> = .None
+    live_head: Commit = .C1
+    merge: MergePhase = .Open
+    follower: State = .Approved
+    r1: CommitVerdict = .None
+    r2: CommitVerdict = .None
+    r3: CommitVerdict = .None
+    // An in-flight pr-review started on an earlier commit or before a newer review.
+    in_flight: Option<Commit> = .None
+    in_flight_stale_head: bool = false
+    in_flight_stale_commit: bool = false
+    retried: bool = false
+    saw_stale_head: bool = false
+    saw_stale_same_commit: bool = false
+}
+
+fn ReviewWorld.verdict_of(s: ReviewWorld, c: Commit) -> CommitVerdict {
+    match c { .C1 => s.r1, .C2 => s.r2, .C3 => s.r3 }
+}
+
+fn ReviewWorld.set_verdict(s: ReviewWorld, c: Commit, v: CommitVerdict) -> ReviewWorld {
+    let next = s
+    match c {
+        .C1 => next.r1 = v,
+        .C2 => next.r2 = v,
+        .C3 => next.r3 = v,
+    }
+    next
+}
+
+fn verdict_wire(v: CommitVerdict) -> Verdict {
+    match v { .None => .Absent, .Approved => .Approve, .Rejected => .RequestChanges }
+}
+
+// Fold the build evidence and all recorded reviews across C1, C2 and C3 through Blood.
+fn ReviewWorld.review_state_for(s: ReviewWorld, commit: Commit) -> ReviewState {
+    let build_status: Option<RunStatus> = match s.build_state {
+        .Review | .Done => .Some(.Completed),
+        .Failed => .Some(.Failed),
+        .Working => .Some(.Running),
+        _ => .None,
+    }
+    let build = BuildEvidence {
+        status: build_status,
+        corrective: s.corrective_task,
+        same_commit: s.build_head == .Some(commit),
+    }
+    let state = initial_review_state(true, build)
+    for other in [Commit.C1, .C2, .C3] {
+        let v = s.verdict_of(other)
+        if v != .None {
+            state = apply_review(state, ReviewEvidence {
+                status: .Some(.Completed),
+                verdict: verdict_wire(v),
+                same_commit: other == commit,
+                stale: false,
+            })
+        }
+    }
+    state
+}
+
+fn ReviewWorld.expected_valid(s: ReviewWorld, commit: Commit) -> bool {
+    match s.verdict_of(commit) {
+        .Approved => true,
+        .Rejected => false,
+        .None => (s.build_state is .Review | .Done) && !s.corrective_task && s.build_head == .Some(commit),
+    }
+}
+
+fn ReviewWorld.merge_evidence(s: ReviewWorld) -> MergeEvidence {
+    let pull_state: PullState = if s.merge == .Open { .Open } else { .Merged }
+    MergeEvidence {
+        has_pr: s.build_head != .None,
+        same_pr: s.build_head != .None,
+        pull_state,
+        has_merge_commit: s.merge == .Confirmed,
+        has_task_head: s.task_head != .None,
+        has_pull_head: true,
+        same_head: s.task_head == .Some(s.live_head),
+    }
+}
+
+@derive(Copy)
+enum ReviewMove {
+    StartBuild,
+    FinishBuild(bool),
+    RetryBuild,
+    CorrectivePush,
+    ManualPush,
+    RevertToC1,
+    StartReview,
+    CompleteReview(Commit, bool),
+    FinishInFlightApprove,
+    Merge,
+    FinishTask,
+    StartFollower,
+}
+
+struct PullRequestReviews {}
+
+impl verify.Model<ReviewWorld, ReviewMove> for PullRequestReviews {
+    fn init(_m: Self, mut out: Vec<ReviewWorld>) {
+        out.push(ReviewWorld { corrective_task: false, live_head: .C1 })
+        out.push(ReviewWorld { corrective_task: true, live_head: .C1 })
+    }
+
+    fn actions(_m: Self, s: ReviewWorld, mut out: Vec<ReviewMove>) {
+        if s.build_state == .Approved { out.push(.StartBuild) }
+        if s.build_state == .Working {
+            out.push(.FinishBuild(true))
+            if !s.retried { out.push(.FinishBuild(false)) }
+        }
+        if s.build_state == .Failed { out.push(.RetryBuild) }
+        if s.build_state == .Review {
+            if s.merge == .Open {
+                // A corrective build pushes C2, a human replacement push moves to C3, or reverts to C1.
+                if s.live_head == .C1 && !s.corrective_task { out.push(.CorrectivePush) }
+                if s.live_head != .C3 { out.push(.ManualPush) }
+                if s.live_head != .C1 { out.push(.RevertToC1) }
+                if s.in_flight == .None && s.live_head != .C3 { out.push(.StartReview) }
+                if s.in_flight != .None { out.push(.FinishInFlightApprove) }
+                out.push(.CompleteReview(s.live_head, true))
+                out.push(.CompleteReview(s.live_head, false))
+            }
+            if s.merge != .Confirmed { out.push(.Merge) }
+            out.push(.FinishTask)
+        }
+        if s.follower == .Approved { out.push(.StartFollower) }
+    }
+
+    fn step(_m: Self, s: ReviewWorld, e: ReviewMove) -> Option<ReviewWorld> {
+        let next = s
+        match e {
+            .StartBuild => if decide(s.build_state, .Start, Facts { kind: .Build }) == .Allow {
+                next.build_state = advance(s.build_state, .Start)
+            },
+            .FinishBuild(ok) => {
+                let status: RunStatus = if ok { .Completed } else { .Failed }
+                let action = settlement_action(.BuildPr, status, Outcome {})
+                if decide(s.build_state, action, Facts { kind: .Build }) == .Allow {
+                    next.build_state = advance(s.build_state, action)
+                    if ok {
+                        let built: Commit = if s.corrective_task { .C2 } else { .C1 }
+                        next.build_head = .Some(built)
+                        next.task_head = .Some(built)
+                        next.live_head = built
+                    }
+                }
+            },
+            .RetryBuild => if decide(s.build_state, .Retry, Facts { kind: .Build }) == .Allow {
+                next.build_state = advance(s.build_state, .Retry)
+                next.retried = true
+            },
+            .CorrectivePush => {
+                // Corrective build (--pr N) completes on C2; updates tracked task_head to C2.
+                next.live_head = .C2
+                if head_update(.BuildPr, .Completed, Outcome {}, true, true, false) == .Update {
+                    next.task_head = .Some(.C2)
+                }
+                if s.in_flight != .None { next.in_flight_stale_head = true }
+            },
+            .ManualPush => {
+                // Human pushes C3 outside build-pr; task_head does not change until reviewed.
+                next.live_head = .C3
+                if s.in_flight != .None { next.in_flight_stale_head = true }
+            },
+            .RevertToC1 => {
+                next.live_head = .C1
+            },
+            .StartReview => {
+                next.in_flight = .Some(s.live_head)
+                next.in_flight_stale_head = false
+                next.in_flight_stale_commit = false
+            },
+            .CompleteReview(commit, approved) => {
+                let verdict: Verdict = if approved { .Approve } else { .RequestChanges }
+                let cv: CommitVerdict = if approved { .Approved } else { .Rejected }
+                next = next.set_verdict(commit, cv)
+                if s.in_flight == .Some(commit) { next.in_flight_stale_commit = true }
+                if head_update(.PrReview, .Completed, Outcome { verdict }, true, true, false) == .Update {
+                    next.task_head = .Some(commit)
+                    if s.in_flight != .None && s.in_flight != .Some(commit) {
+                        next.in_flight_stale_head = true
+                    }
+                }
+            },
+            .FinishInFlightApprove => if s.in_flight is .Some(commit) {
+                let stale_head = s.in_flight_stale_head
+                let stale_commit = s.in_flight_stale_commit
+                let updated = head_update(.PrReview, .Completed, Outcome { verdict: .Approve }, true, true, stale_head)
+                if updated == .Update { next.task_head = .Some(commit) }
+                if updated == .KeepStale { next.saw_stale_head = true }
+                if stale_commit {
+                    // Verify apply_review refuses to override newer commit review evidence.
+                    let before = s.review_state_for(commit)
+                    let after = apply_review(before, ReviewEvidence {
+                        status: .Some(.Completed), verdict: .Approve, same_commit: true, stale: true,
+                    })
+                    if before == .RejectedReview && after == .RejectedReview {
+                        next.saw_stale_same_commit = true
+                    }
+                } else {
+                    next = next.set_verdict(commit, .Approved)
+                }
+                next.in_flight = .None
+                next.in_flight_stale_head = false
+                next.in_flight_stale_commit = false
+            },
+            .Merge => next.merge = if s.merge == .Open { .PendingCommit } else { .Confirmed },
+            .FinishTask => {
+                let rs = s.review_state_for(s.live_head)
+                if finish_build(s.build_state, s.merge_evidence(), rs) == .Allow {
+                    next.build_state = advance(s.build_state, .Finish)
+                }
+            },
+            .StartFollower => {
+                let waiting = s.build_state != .Done
+                if decide(s.follower, .Start, Facts { kind: .Workflow, waiting }) == .Allow {
+                    next.follower = advance(s.follower, .Start)
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: ReviewWorld, mut broken: Vec<verify.FailureId>) {
+        // Property 1: Approval of one commit can never authorize a different commit.
+        for c in [Commit.C1, .C2, .C3] {
+            let rs = s.review_state_for(c)
+            if rs.valid() != s.expected_valid(c) {
+                broken.push(verify.FailureId.invariant("commit_binding", .Custom("wrong_commit_validity")))
+            }
+            // Property 2: A stale approval can never override a newer rejection on the same commit.
+            if s.verdict_of(c) == .Rejected {
+                let after = apply_review(rs, ReviewEvidence {
+                    status: .Some(.Completed), verdict: .Approve, same_commit: true, stale: true,
+                })
+                if after.valid() {
+                    broken.push(verify.FailureId.invariant("staleness", .Custom("stale_override")))
+                }
+            }
+        }
+
+        // Property 3: Watcher review requirement matches exact head + commit validity.
+        let live_rs = s.review_state_for(s.live_head)
+        let same_head = s.task_head == .Some(s.live_head)
+        let needs = task_needs_review(s.build_state, .Build, same_head, live_rs)
+        let expected_needs = s.build_state == .Review && !(same_head && s.expected_valid(s.live_head))
+        if needs != expected_needs {
+            broken.push(verify.FailureId.invariant("watch", .Custom("wrong_review_needed")))
+        }
+        if needs && finish_build(s.build_state, s.merge_evidence(), live_rs) == .Allow {
+            broken.push(verify.FailureId.invariant("watch", .Custom("finished_while_review_needed")))
+        }
+
+        // Property 4: Unreviewed corrections and mismatched commits can never finish or release dependent work.
+        if s.follower == .Working && s.build_state != .Done {
+            broken.push(verify.FailureId.invariant("dependency", .Custom("premature_release")))
+        }
+        if s.build_state == .Done {
+            if s.merge != .Confirmed || !same_head || !s.expected_valid(s.live_head) {
+                broken.push(verify.FailureId.invariant("finish", .Custom("unreviewed_or_mismatched_merge")))
+            }
+            if (s.corrective_task || s.live_head != .C1) && s.verdict_of(s.live_head) != .Approved {
+                broken.push(verify.FailureId.invariant("correction", .Custom("unreviewed_correction_finished")))
+            }
+        }
+    }
+}
+
+test "model proves commit binding, staleness protection and dependent release across builds and corrections" {
+    let graph = verify.spec<PullRequestReviews, ReviewWorld, ReviewMove>(PullRequestReviews {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let original_correction_released = false
+    let corrective_task_retried_released = false
+    let manual_replacement_released = false
+    let stale_head_blocked = false
+    let stale_commit_blocked = false
+    let reverted_blocked = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if !s.corrective_task && s.follower == .Working && s.live_head == .C2 { original_correction_released = true }
+            if s.corrective_task && s.retried && s.follower == .Working && s.live_head == .C2 { corrective_task_retried_released = true }
+            if !s.corrective_task && s.follower == .Working && s.live_head == .C3 { manual_replacement_released = true }
+            if s.saw_stale_head && s.task_head == .Some(.C2) { stale_head_blocked = true }
+            if s.saw_stale_same_commit { stale_commit_blocked = true }
+            if s.build_state == .Review && s.task_head == .Some(.C2) && s.live_head == .C1 && s.merge == .Confirmed { reverted_blocked = true }
+        }
+    }
+    assert original_correction_released
+    assert corrective_task_retried_released
+    assert manual_replacement_released
+    assert stale_head_blocked
+    assert stale_commit_blocked
+    assert reverted_blocked
+}

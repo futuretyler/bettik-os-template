@@ -1,0 +1,1240 @@
+#!/usr/bin/python3
+"""Coordinate personal projects and use the GitHub account of each checkout."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sqlite3
+import sys
+import tempfile
+import time
+
+OS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(OS / "tools/home"))
+import decision_client
+import home_config
+import machine
+import maintenance
+import skills
+import snapshot
+
+STORAGE = Path(os.environ.get("PERSONAL_BLOODFLOW_HOME") or Path.home() / ".bloodflow-personal").expanduser().resolve()
+# A commit publication gives Bloodflow an isolated view of the home. Tests also override these paths and timers.
+HOME = Path(os.environ.get("PERSONAL_HOME") or OS.parent).resolve()
+POLL = float(os.environ.get("POLL_SECONDS") or 30)
+MINUTE = float(os.environ.get("MINUTE_SECONDS") or 60)
+PROJECTS = HOME / "work/projects"
+# Work repository owners and logins loaded from local fleet/home.json (empty if unconfigured).
+WORK = home_config.work_accounts(OS.parent, HOME)
+NOTES = {
+    "project.md": ("Goal", "Current state", "How to verify", "Decisions"),
+    "punchlist.md": ("Next", "Later", "Blocked"),
+    "log.md": ("History",),
+}
+# T3 Code and launchd start programs with a short PATH.
+os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+T3 = os.environ.get("T3CODE_CLI_PATH") or str(Path.home() / ".t3/bin/t3")
+for variable in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+                 "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+    os.environ.pop(variable, None)
+os.environ["GH_HOST"] = "github.com"
+HELPER = "credential.https://github.com.helper"
+SIGN_IN = "Sign in with gh auth login, write repo, account and base in {folder}/settings.json, then run os/bin/os add {root}"
+
+
+def run(args, stdin="", env=None):
+    """The output of a program. A failure is a ValueError with the words of the program."""
+    done = subprocess.run(args, input=stdin, capture_output=True, text=True, env=env)
+    if done.returncode:
+        raise ValueError((done.stderr or done.stdout).strip() or f"{args[0]} ended with code {done.returncode}.")
+    return done.stdout
+
+
+# The projects
+
+def check_personal(path):
+    root = str(path.resolve()).lower()
+    work = home_config.work_folders(OS.parent, HOME)
+    if any(root == str(folder).lower() or root.startswith(str(folder).lower() + "/") for folder in work):
+        raise ValueError("That is a work folder.")
+
+
+def checkout(path):
+    try:
+        top = run(["git", "-C", str(path.expanduser().resolve()), "rev-parse", "--show-toplevel"])
+    except ValueError:
+        raise ValueError(f"No Git checkout at {path}")
+    root = Path(top.rstrip("\n")).resolve()
+    check_personal(root)
+    if root == HOME or HOME in root.parents or "\n" in str(root):
+        raise ValueError("Choose a separate Git checkout outside this workspace.")
+    return root
+
+
+def projects():
+    return sorted(p for p in PROJECTS.iterdir() if not p.name.startswith("."))
+
+
+def location(project, *, canonical=False):
+    if project.is_symlink() or not project.is_dir():
+        raise ValueError(f"Expected a project folder at {project}")
+    record = project / "checkout"
+    if record.is_symlink():
+        raise ValueError(f"Expected one absolute path in {record}")
+    raw = record.read_text().rstrip("\n")
+    if not Path(raw).is_absolute() or "\n" in raw:
+        raise ValueError(f"Expected one absolute path in {project}/checkout")
+    root = Path(raw).resolve()
+    if canonical and root != Path(raw):
+        raise ValueError("The registered checkout was redirected. Check the project location.")
+    return root
+
+
+def github_repo(url):
+    owner = re.search(r"[:/]([^:/]+)/[^/]+/?$", url)
+    if owner and owner[1].lower() in WORK:
+        raise ValueError("The origin is a work repository. This workspace is for personal projects.")
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?", url, re.I)
+    if not match:
+        return ""
+    return f"{match[1]}/{match[2]}"
+
+
+def check_origin(root, repo):
+    if not repo and "origin" not in run(["git", "-C", str(root), "remote"]).splitlines():
+        return
+    for flags in ([], ["--push"]):
+        urls = run(["git", "-C", str(root), "remote", "get-url", *flags, "--all", "origin"]).splitlines()
+        if len(urls) != 1 or github_repo(urls[0]).lower() != repo.lower() or not repo:
+            raise ValueError(f"The origin of {root} does not match {repo or 'a local project'}. Check the fetch and push URLs.")
+
+
+def origin_repo(root):
+    if "origin" not in run(["git", "-C", str(root), "remote"]).splitlines():
+        return ""
+    repo = github_repo(run(["git", "-C", str(root), "remote", "get-url", "origin"]).strip())
+    check_origin(root, repo)
+    return repo
+
+
+def github_settings(root):
+    """The settings that GitHub can give. A checkout with no GitHub remote gets empty ones."""
+    found = {"repo": origin_repo(root), "account": "", "base": "main", "checks": [], "bots": ["chatgpt-codex-connector", "greptile-apps"]}
+    if not found["repo"]:
+        return found
+    try:
+        logins = run(["gh", "auth", "status", "--json", "hosts", "--jq", '.hosts["github.com"][].login']).split()
+    except ValueError:
+        logins = []
+    for login in logins:
+        if login.lower() in WORK:
+            continue
+        try:
+            env = {**os.environ, "GH_TOKEN": token_of(login)}
+            # GitHub gives the present name of a repository that was renamed.
+            row = json.loads(run(["gh", "api", f"repos/{found['repo']}"], env=env))
+        except ValueError:
+            continue
+        if row["permissions"]["push"]:
+            if row["full_name"].lower() != found["repo"].lower():
+                raise ValueError("GitHub reports a different repository name. Update origin and register the checkout again.")
+            return {**found, "repo": row["full_name"], "account": login, "base": row["default_branch"]}
+    return found
+
+
+def login_of(account):
+    """The Git helper for one login. `gh` alone gives the token of the login that is active on the machine."""
+    gh = shutil.which("gh")
+    return (f"!GH_TOKEN=$(env -u GH_TOKEN -u GITHUB_TOKEN {shlex.quote(gh)} auth token --hostname github.com --user {account}) "
+            f'&& test -n "$GH_TOKEN" && GH_TOKEN="$GH_TOKEN" GH_HOST=github.com {shlex.quote(gh)} auth git-credential')
+
+
+def connect(root, account):
+    """Prepare a checkout for agents. T3 Code makes worktrees with its own Git, so the login must be in the checkout."""
+    if account:
+        run(["git", "-C", str(root), "config", "--replace-all", HELPER, ""])  # Empty: forget the helpers of the machine.
+        run(["git", "-C", str(root), "config", "--add", HELPER, login_of(account)])
+        print(f"Git in {root} now uses the GitHub login {account}.")
+    try:
+        run([T3, "project", "add", str(root)])
+        print(f"T3 Code now has the project {root}.")
+    except (OSError, ValueError) as error:
+        if "already exists" not in str(error):
+            print(f"T3 Code did not take the project {root}, and agents need it there. Later: {T3} project add {shlex.quote(str(root))}")
+
+
+def slug(name):
+    if not re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", name):
+        raise ValueError("Use lowercase letters, digits and single hyphens for names.")
+    return name
+
+
+def project_folder(name):
+    folder = PROJECTS / slug(name)
+    if folder.is_symlink() or not folder.is_dir():
+        known = ", ".join(p.name for p in projects()) or "none"
+        raise ValueError(f"No project {name}. Known projects: {known}. Add one with os/bin/os create NAME.")
+    return folder
+
+
+def repository_folder(name):
+    parent, separator, alias = name.partition(":")
+    folder = project_folder(parent)
+    if separator:
+        repos = folder / "repos"
+        folder = repos / slug(alias)
+        if repos.is_symlink() or folder.is_symlink() or not folder.is_dir():
+            raise ValueError(f"No repository {name}.")
+    return folder
+
+
+def repositories(folder):
+    """The original one-checkout format is also a valid project."""
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"Expected a project folder at {folder}")
+    if any((folder / file).exists() for file in ("settings.json", "checkout")):
+        yield folder.name
+    repos = folder / "repos"
+    if repos.is_symlink():
+        raise ValueError(f"Unexpected link at {repos}")
+    if repos.exists():
+        for entry in sorted(repos.iterdir()):
+            if not entry.name.startswith("."):
+                yield f"{folder.name}:{entry.name}"
+
+
+def catalog():
+    rows = []
+    for folder in projects():
+        targets = []
+        row = {"name": folder.name, "folder": str(folder), "repositories": targets}
+        try:
+            for name in repositories(folder):
+                try:
+                    targets.append({"name": name, "checkout": str(location(repository_folder(name)))})
+                except (ValueError, OSError) as error:
+                    targets.append({"name": name, "problem": str(error)})
+        except (ValueError, OSError) as error:
+            row["problem"] = str(error)
+        rows.append(row)
+    return rows
+
+
+def git_directory(path):
+    return Path(run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()).resolve()
+
+
+def registered(root):
+    shared = git_directory(root)
+    for folder in projects():
+        for name in repositories(folder):
+            other = location(repository_folder(name))
+            if other == root or (other.exists() and git_directory(other) == shared):
+                return name
+    return None
+
+
+def locate(path):
+    path = path.expanduser().resolve()
+    for folder in projects():
+        if path == folder or folder in path.parents:
+            return project(folder.name)
+    name = registered(checkout(path))
+    if not name:
+        raise ValueError(f"No registered project for {path}.")
+    return project(name)
+
+
+def create(name, goal="", done="", *, root=None, settings=None, parent=None, state="", steps=()):
+    if parent:
+        base = project_folder(parent) / "repos"
+        if base.is_symlink():
+            raise ValueError(f"Unexpected link at {base}")
+        base.mkdir(exist_ok=True)
+    else:
+        base = PROJECTS
+    if not parent and name == "all":
+        raise ValueError("The name all is reserved for pause and resume.")
+    dest = base / slug(name)
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(f"{name} already exists. Choose another name.")
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        folder = Path(tmp) / name
+        folder.mkdir()
+        if root:
+            (folder / "checkout").write_text(f"{root}\n")
+            (folder / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+        if not parent:
+            entries = {
+                "Goal": goal, "How to verify": done, "Current state": state,
+                "Next": "\n".join(f"- [ ] {item.strip()}" for item in steps),
+                "History": f"### {time.strftime('%Y-%m-%d')}\n\n{state}" if state else "",
+            }
+            for file, headings in NOTES.items():
+                sections = [f"# {name}"]
+                for heading in headings:
+                    sections.append(f"## {heading}")
+                    if entries.get(heading, "").strip():
+                        sections.append(entries[heading].strip())
+                (folder / file).write_text("\n\n".join(sections) + "\n")
+        folder.rename(dest)
+    print(dest / ("settings.json" if parent else "project.md"))
+    return dest
+
+
+def add(path, name, parent):
+    root = checkout(path)
+    alias = slug(name or re.sub("[^a-z0-9]+", "-", root.name.lower()).strip("-"))
+    if parent:
+        project_folder(parent)
+        guard(parent, "manage")
+    existing = registered(root)
+    if existing:
+        it = project(existing)
+        if it["checkout"] != str(root) or ((parent or name) and existing != (f"{parent}:{alias}" if parent else alias)):
+            raise ValueError(f"This checkout is already registered as {existing}.")
+        if not parent:
+            guard(existing, "manage")
+        print(f"Already registered in {it['folder']}")
+        return connect(root, it["account"])
+    settings = github_settings(root)
+    dest = create(alias, root=root, settings=settings, parent=parent)
+    if settings["repo"] and not settings["account"]:
+        print(f"No GitHub login on this Mac can push to {settings['repo']}. {SIGN_IN.format(folder=dest, root=shlex.quote(str(root)))}")
+    connect(root, settings["account"])
+
+
+def project(name):
+    """A workflow target always has a notes folder. Only a repository has Git settings."""
+    folder = repository_folder(name)
+    common = {"name": name, "folder": str(project_folder(name.split(":")[0])), "flows": str(OS / "bin/bloodflow")}
+    if ":" not in name and not (folder / "settings.json").exists() and not (folder / "checkout").exists():
+        return {**common, "checkout": str(folder), "repo": "", "account": "", "base": "", "checks": [], "bots": []}
+    if (folder / "settings.json").is_symlink():
+        raise ValueError(f"Unexpected settings link in {folder}")
+    try:
+        given = json.loads((folder / "settings.json").read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Can't read {folder}/settings.json. {error}")
+    texts, lists = ("repo", "account", "base"), ("checks", "bots")
+    if not isinstance(given, dict) or set(given) != {*texts, *lists} or any(type(given[k]) is not str for k in texts) or any(
+        type(given[k]) is not list or any(type(x) is not str for x in given[k]) for k in lists
+    ):
+        raise ValueError(f"{folder}/settings.json needs the texts repo, account and base, and the lists checks and bots.")
+    if not re.fullmatch(r"([\w.-]+/[\w.-]+)?", given["repo"]) or not re.fullmatch(r"[\w-]*", given["account"]):
+        raise ValueError(f"{folder}/settings.json needs a repo such as owner/name, and an account that is a GitHub login.")
+    if decision_client.decide(
+        "accountBoundary",
+        {
+            "isWorkOwner": given["repo"].split("/")[0].lower() in WORK,
+            "isWorkAccount": given["account"].lower() in WORK,
+            "hasRepo": True,
+            "hasAccount": True,
+        },
+    ) == "deny_work_boundary":
+        raise ValueError(f"{folder}/settings.json names a work repository or a work account.")
+    root = location(folder)
+    if checkout(root) != root:
+        raise ValueError(f"{root} is not the top folder of a Git checkout.")
+    check_origin(root, given["repo"])
+    return {**common, "checkout": str(root), **given}
+
+
+def setup_repositories(name, existing, selected):
+    targets = {}
+    if existing:
+        for target in repositories(project_folder(name)):
+            settings = project(target)
+            targets[target] = Path(settings["checkout"])
+    attached = set(targets)
+    aliases = set()
+    for alias, path in selected:
+        target = f"{name}:{slug(alias)}"
+        if target in aliases:
+            raise ValueError(f"Duplicate repository name {target}.")
+        aliases.add(target)
+        root = checkout(Path(path))
+        if target in targets and targets[target] != root:
+            raise ValueError(f"{target} already has a different checkout.")
+        if target not in attached:
+            previous = registered(root)
+            if previous:
+                raise ValueError(f"This checkout is already registered as {previous}.")
+        targets[target] = root
+    seen = set()
+    rows = []
+    for target, root in targets.items():
+        shared = git_directory(root)
+        check_personal(shared)
+        if shared in seen:
+            raise ValueError(f"Duplicate checkout at {root}.")
+        seen.add(shared)
+        repo = origin_repo(root)
+        git = ["git", "--no-optional-locks", "-C", str(root)]
+        head = run([*git, "rev-parse", "--revs-only", "HEAD"]).strip()
+        rows.append({"name": target, "checkout": str(root), "repo": repo, "head": head or None,
+                     "status": run([*git, "status", "--short", "--branch"]).rstrip(),
+                     "registered": target in attached})
+    return rows
+
+
+def setup_project(args):
+    in_home = Path.cwd().resolve() == HOME
+    actor = os.environ.get("T3CODE_THREAD_ID", "")
+    is_t3_thread = bool(actor) and actor != "local" and actor == actor.strip()
+    pre = decision_client.decide(
+        "decideSetupGovernance",
+        {"inHome": in_home, "isT3Thread": is_t3_thread, "isReservedAll": False},
+    )
+    if pre == "deny_not_home":
+        raise ValueError("Start setup in the bettik-os project.")
+    if pre == "deny_not_thread":
+        raise ValueError("Start setup in a T3 thread. Use os create for notes only.")
+    name = slug(args.name)
+    status = json.loads(run([*HOME_CLI, "status", "--json"]))
+    current = next((row for row in status["projects"] if row["name"] == name), None)
+    other = next((row for row in status["projects"] if row["owner"] == actor and row["name"] != name), None)
+    setup_decision = decision_client.decide(
+        "decideSetupGovernance",
+        {
+            "inHome": in_home,
+            "isT3Thread": is_t3_thread,
+            "isReservedAll": name == "all",
+            "ownsOtherProject": other is not None,
+            "existingProject": current is not None,
+            "ownedByOther": current is not None and bool(current["owner"]) and current["owner"] != actor,
+        },
+    )
+    if setup_decision == "deny_reserved_name":
+        raise ValueError("The name all is reserved for pause and resume.")
+    if setup_decision == "deny_owns_other":
+        raise ValueError(f"This thread owns {other['name']}. Use a fresh home thread for {name}.")
+    if setup_decision == "deny_owned":
+        raise ValueError(f"{name} belongs to {current['owner']}. Ask for a handoff.")
+    if current:
+        guard(name, "manage")
+        folder = project_folder(name)
+        for file in NOTES:
+            if (folder / file).is_symlink() or not (folder / file).is_file():
+                raise ValueError(f"Expected a regular file at {folder / file}.")
+    repos = setup_repositories(name, current is not None, args.repo)
+    if args.preview:
+        print(json.dumps({"name": name, "exists": current is not None, "owner": current and current["owner"],
+                          "folder": str(PROJECTS / name), "repositories": repos}))
+        return
+    if not current:
+        for key in ("goal", "done", "state"):
+            if not getattr(args, key).strip():
+                raise ValueError(f"Supply --{key} for the new project.")
+        if not args.next or any(not step.strip() or len(step.splitlines()) != 1 for step in args.next):
+            raise ValueError("Supply one --next per punchlist item.")
+        create(name, args.goal, args.done, state=args.state.strip(), steps=args.next)
+    run([*HOME_CLI, "claim", name])
+    for item in repos:
+        if not item["registered"]:
+            add(Path(item["checkout"]), item["name"].split(":")[1], name)
+    print(f"This thread owns {name}. Notes are in {PROJECTS / name}.")
+
+
+def doctor(full=False):
+    seen = set()
+    errors = []
+    for folder in projects():
+        try:
+            names = list(repositories(folder))
+            errors += [f"Missing {folder / file}" for file in NOTES if not (folder / file).is_file()]
+        except (ValueError, OSError) as error:
+            errors.append(f"{folder.name} - {error}")
+            continue
+        for name in names:
+            try:
+                it = project(name)
+                path = it["checkout"]
+                if full and it["repo"] and not any(command.strip() for command in it["checks"]):
+                    errors.append(f"Fill checks for {name} in {repository_folder(name) / 'settings.json'} before building.")
+                if it["repo"] and not it["account"]:
+                    errors.append(f"No GitHub login for {it['repo']}. {SIGN_IN.format(folder=repository_folder(name), root=shlex.quote(path))}")
+                if it["account"] and login_of(it["account"]) not in run(["git", "-C", path, "config", "--list"]):
+                    errors.append(f"Git in {path} does not use the login {it['account']}. Run os/bin/os add {shlex.quote(path)}")
+                shared = git_directory(path)
+                if shared in seen:
+                    raise ValueError(f"Duplicate checkout at {path}")
+                seen.add(shared)
+            except (ValueError, OSError) as error:
+                errors.append(f"{name} - {error}")
+    if errors:
+        raise SystemExit("\n".join(errors))
+    print(f"OK. {len(projects())} personal projects, {len(seen)} repositories.")
+
+
+def machine_checkout(name):
+    folder = repository_folder(name)
+    if not (folder / "checkout").is_file():
+        raise ValueError("Select a registered personal checkout.")
+    root = location(folder, canonical=True)
+    check_personal(root)
+    if root != Path(project(name)["checkout"]):
+        raise ValueError("The checkout changed during validation.")
+    check_personal(git_directory(root))
+    return root
+
+
+# GitHub, as the account of a project
+
+def token_of(account):
+    token = run(["gh", "auth", "token", "--hostname", "github.com", "--user", account]).strip()
+    if not token:
+        raise ValueError(f"No token for the GitHub account {account}. Sign in again.")
+    return token
+
+
+def as_account(it):
+    """The environment of a program that acts as the account of the project. The token is in no argument and no output."""
+    boundary = decision_client.decide(
+        "accountBoundary",
+        {
+            "isWorkOwner": it["repo"].split("/")[0].lower() in WORK if it["repo"] else False,
+            "isWorkAccount": it["account"].lower() in WORK if it["account"] else False,
+            "hasRepo": bool(it["repo"]),
+            "hasAccount": bool(it["account"]),
+        },
+    )
+    if boundary == "deny_work_boundary":
+        raise ValueError(f"{it['name']} names a work repository or a work account.")
+    if boundary == "deny_missing_config":
+        raise ValueError(f"{it['name']} has no repo or no account, so nothing can go to GitHub. {SIGN_IN.format(folder=it['folder'], root=shlex.quote(it['checkout']))}")
+    config = [
+        ("credential.https://github.com.helper", ""),  # Empty: forget the helpers of the machine.
+        ("credential.https://github.com.helper", "!gh auth git-credential"),
+        # An SSH address would use the key of the machine, and that key can belong to another account.
+        ("url.https://github.com/.insteadOf", "git@github.com:"),
+        ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+    ]
+    env = {**os.environ, "GH_TOKEN": token_of(it["account"]), "GH_REPO": it["repo"], "GH_PROMPT_DISABLED": "1"}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": str(len(config))})
+    for at, (key, value) in enumerate(config):
+        env.update({f"GIT_CONFIG_KEY_{at}": key, f"GIT_CONFIG_VALUE_{at}": value})
+    return env
+
+
+def gh(it, *args, stdin=""):
+    return run(["gh", *args], stdin, as_account(it))
+
+
+def git(it, *args):
+    return run(["git", "-C", it["checkout"], *args], env=as_account(it)).strip()
+
+
+def wrapper_destination(it, program, args):
+    """Reject destination changes before giving a subprocess the login of this checkout."""
+    if not args or args[0].startswith("-"):
+        raise ValueError("Use the command name first. Do not override the registered checkout.")
+    if program == "gh":
+        if args[0] in ("auth", "alias", "extension", "config", "ssh-key", "gpg-key"):
+            raise ValueError("This wrapper cannot manage the GitHub account.")
+        if any(arg.startswith(("-R", "--repo", "--hostname")) for arg in args):
+            raise ValueError("Do not override the registered GitHub destination.")
+        if args[0] == "api":
+            prefix = "repos/" + it["repo"].lower()
+            endpoint = args[1].lower().strip("/") if len(args) > 1 else ""
+            if not (endpoint == prefix or endpoint.startswith(prefix + "/")) or ".." in endpoint or "%" in endpoint:
+                raise ValueError("Use an API endpoint of the registered repository.")
+        for arg in args:
+            match = re.match(r"https?://github\.com/([^/]+/[^/#?]+)", arg, re.I)
+            if match and match[1].lower() != it["repo"].lower():
+                raise ValueError("Use a URL of the registered repository.")
+    elif args[0] in ("fetch", "pull", "push", "ls-remote"):
+        destination = next((arg for arg in args[1:] if not arg.startswith("-")), None)
+        if destination != "origin" or any(arg.startswith(("--repo", "--all", "--multiple", "--upload-pack", "--receive-pack", "--exec")) for arg in args):
+            raise ValueError("Use the registered remote origin.")
+
+
+def git_folder(it):
+    """The worktree of the project that the caller is in, or the checkout. A push from the wrong one says that all is up to date."""
+    try:
+        return "." if git_directory(".") == git_directory(it["checkout"]) else it["checkout"]
+    except ValueError:
+        return it["checkout"]
+
+
+PULL = """query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
+number url title body state isDraft isCrossRepository mergeable mergeStateStatus mergeCommit{oid} reviewDecision headRefName headRefOid baseRefName additions
+author{login} files(first:100){nodes{path}}
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
+...on CheckRun{name status conclusion detailsUrl startedAt checkSuite{workflowRun{workflow{name}}}}
+...on StatusContext{context state targetUrl createdAt}}}}}}}
+comments(last:50){nodes{...post}}
+reviews(last:50){nodes{id url state submittedAt authorAssociation author{__typename login} body}}
+reviewThreads(last:100){pageInfo{hasPreviousPage} nodes{id isResolved path line comments(first:30){nodes{...post}}}}}}}
+fragment post on Comment{id url:id createdAt lastEditedAt authorAssociation author{__typename login} body}"""
+
+
+def pull(it, number, *, for_merge=False):
+    """What the workflows need to know about a pull request, in one read of GitHub."""
+    if not it["repo"]:
+        raise ValueError("Choose a registered GitHub repository with PROJECT:NAME.")
+    owner, name = it["repo"].split("/")
+    for left in range(5, 0, -1):
+        said = gh(it, "api", "graphql", "-f", f"query={PULL}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}")
+        pr = json.loads(said)["data"]["repository"]["pullRequest"]
+        pr_state = pr["state"].lower()
+        mergeable_raw = (pr["mergeable"] or "").lower()
+        mergeable = mergeable_raw if mergeable_raw in ("mergeable", "conflicting", "unknown") else "other"
+        # A read starts the work on the merge state, and a later read has it.
+        if not decision_client.decide("pullMergeableRetry", pr_state, mergeable, left):
+            break
+        time.sleep(min(POLL, 3))
+
+    rollup = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] if pr["commits"]["nodes"] else None
+    contexts = rollup["contexts"] if rollup else {"nodes": [], "pageInfo": {"hasNextPage": False}}
+    last = {}
+    for row in sorted(contexts["nodes"], key=lambda row: row.get("startedAt") or row.get("createdAt") or ""):
+        if row["__typename"] == "CheckRun":
+            flow = ((row["checkSuite"] or {}).get("workflowRun") or {}).get("workflow", {}).get("name", "")
+            title, url = row["name"], row["detailsUrl"]
+            state = decision_client.decide("checkRunState", row.get("status") or "", row.get("conclusion") or "")
+        else:
+            flow, title, url = "", row["context"], row["targetUrl"]
+            state = decision_client.decide("statusContextState", row.get("state") or "")
+        # A check that ran again has the name of the first one. The last one counts.
+        last[flow, title] = {"name": f"{flow} / {title}" if flow else title, "state": state, "url": url or ""}
+    checks = list(last.values())
+    states = {check["state"] for check in checks}
+    ci = decision_client.decide(
+        "aggregateCi",
+        {
+            "hasPending": "pending" in states,
+            "hasFailed": "failed" in states,
+            "hasPassed": "passed" in states,
+            "hasNextPage": bool(contexts["pageInfo"]["hasNextPage"]),
+        },
+    )
+
+    posts = []
+
+    def post(row, kind, thread="", path="", line=0, resolved=False, state=""):
+        login = (row["author"] or {}).get("login", "ghost")
+        is_bot = (row["author"] or {}).get("__typename") == "Bot"
+        trusted = decision_client.decide(
+            "postTrust",
+            {
+                "isBot": is_bot,
+                "inAllowedBots": login in it["bots"],
+                "trustedAssociation": row["authorAssociation"] in ("OWNER", "MEMBER", "COLLABORATOR"),
+            },
+        )
+        has_mark = re.search(r"\A<!-- (build-pr|pr-review|pr-watch) |^<!-- pr-watch [^\n]* -->\s*\Z", row["body"], re.M) is not None
+        mine = decision_client.decide("postIsMine", login.lower() == it["account"].lower(), has_mark)
+        posts.append({
+            "id": row["id"], "kind": kind, "thread": thread, "author": login, "state": state, "path": path, "line": line or 0,
+            "trusted": trusted,
+            "bot": is_bot,
+            "mine": mine,
+            "resolved": resolved,
+            "at": row.get("lastEditedAt") or row.get("createdAt") or row.get("submittedAt") or "", "text": row["body"][:6000],
+        })
+
+    for row in pr["comments"]["nodes"]:
+        post(row, "comment")
+    for row in pr["reviews"]["nodes"]:
+        if decision_client.decide(
+            "includeReviewPost",
+            {
+                "hasBody": bool(row["body"].strip()),
+                "isApproved": row["state"] == "APPROVED",
+                "isChangesRequested": row["state"] == "CHANGES_REQUESTED",
+            },
+        ):
+            post(row, "review", state=row["state"].lower())
+    for thread in pr["reviewThreads"]["nodes"]:
+        for row in thread["comments"]["nodes"]:
+            post(row, "thread", thread["id"], thread["path"], thread["line"], thread["isResolved"])
+    said = {
+        "number": pr["number"], "url": pr["url"], "title": pr["title"], "body": pr["body"], "state": pr["state"].lower(),
+        "draft": pr["isDraft"], "fork": pr["isCrossRepository"], "author": (pr["author"] or {}).get("login", "ghost"),
+        "branch": pr["headRefName"], "head": pr["headRefOid"], "base": pr["baseRefName"], "additions": pr["additions"],
+        "merge": (pr.get("mergeCommit") or {}).get("oid", ""),
+        "mergeable": pr["mergeable"].lower(), "decision": (pr["reviewDecision"] or "").lower(),
+        "ci": ci, "checks": checks, "files": [row["path"] for row in pr["files"]["nodes"]], "posts": posts,
+    }
+    # What a watcher waits for. A single check that ends while others run is no news.
+    news = [said["state"], said["draft"], said["head"], said["base"], said["mergeable"], pr["mergeStateStatus"], said["decision"], ci,
+            [check["name"] for check in checks if ci == "failed" and check["state"] == "failed"], [(p["id"], p["at"], p["resolved"]) for p in posts]]
+    if for_merge:
+        threads = pr["reviewThreads"]
+        said["clean"] = pr["mergeStateStatus"] in ("CLEAN", "HAS_HOOKS")
+        said["threads_clear"] = not threads["pageInfo"]["hasPreviousPage"] and all(
+            thread["isResolved"] for thread in threads["nodes"])
+    return {**said, "print": hashlib.sha256(json.dumps(news).encode()).hexdigest()[:16]}
+
+
+def review_needed(target, number, head):
+    if not (STORAGE / "bloodflow.sqlite").is_file():
+        return False
+    return json.loads(run([*HOME_CLI, "review-needed", "--", target, str(number), head]))
+
+
+def wait_for(it, number, until, head, since, minutes):
+    """Read a pull request until its checks ended or something changed. `late` is true when the time was over first."""
+    end, faults, quiet = time.monotonic() + minutes * MINUTE, 0, 0
+    while True:
+        try:
+            seen, faults = pull(it, number), 0
+        except (ValueError, KeyError, TypeError) as error:
+            faults += 1
+            if decision_client.decide("waitFaultAction", faults, time.monotonic() >= end) == "abort":
+                raise ValueError(f"GitHub did not give the pull request {faults} times. {error}")
+            time.sleep(POLL)
+            continue
+        if until == "change":
+            seen["review_needed"] = review_needed(it["name"], number, seen["head"])
+            if seen["review_needed"]:
+                seen["print"] += "-review"
+        step = decision_client.decide(
+            "pollStep",
+            {
+                "until": until,
+                "printChanged": seen["print"] != since,
+                "pullState": seen["state"],
+                "sameHead": seen["head"] == head,
+                "ci": seen["ci"],
+                "priorQuiet": quiet,
+                "timedOut": time.monotonic() >= end,
+            },
+        )
+        quiet = step["quiet"]
+        if step["outcome"] != "continue":
+            return {**seen, "late": step["outcome"] == "timeout"}
+        time.sleep(POLL)
+
+
+def push(it, folder, branch, was, commit):
+    """Push one commit to one branch, when the branch still holds `was` (empty: the branch is new). A second try is safe."""
+    same_repo = git_directory(folder) == git_directory(it["checkout"])
+    if same_repo:
+        check_origin(folder, it["repo"])
+    valid_branch = (
+        not branch.startswith(("-", "refs/"))
+        and subprocess.run(["git", "check-ref-format", f"refs/heads/{branch}"], capture_output=True).returncode == 0
+    )
+    valid_commit = bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit))
+    valid_was = (not was) or bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", was))
+    is_base = branch == it["base"]
+    ref = f"refs/heads/{branch}"
+
+    def remote():
+        return (git(it, "ls-remote", "origin", ref).split() or [""])[0]
+
+    can_probe = same_repo and valid_branch and valid_commit and valid_was and not is_base
+    held = remote() if can_probe else ""
+    is_ancestor = False
+    if can_probe and held != commit and held == was and was:
+        try:
+            is_ancestor = git(it, "-C", folder, "merge-base", was, commit) == was
+        except ValueError:
+            is_ancestor = False
+
+    decision = decision_client.decide(
+        "decidePush",
+        {
+            "sameRepo": same_repo,
+            "validBranch": valid_branch,
+            "validCommit": valid_commit,
+            "validWas": valid_was,
+            "isBaseBranch": is_base,
+            "remoteMatchesCommit": can_probe and held == commit,
+            "remoteMatchesWas": can_probe and held == was,
+            "hasWas": bool(was),
+            "isAncestor": is_ancestor,
+        },
+    )
+    if decision == "deny_wrong_repo":
+        raise ValueError("This worktree belongs to another repository.")
+    if decision == "deny_invalid_branch":
+        raise ValueError("Invalid branch name.")
+    if decision == "deny_invalid_commit":
+        raise ValueError("Use a complete commit ID.")
+    if decision == "deny_base_branch":
+        raise ValueError(f"No workflow pushes to {branch}, the base branch.")
+    if decision == "already_complete":
+        return
+    if decision == "deny_branch_moved":
+        raise ValueError(f"The branch {branch} holds {held or 'no commit'}, not {was or 'nothing'}. Another writer changed it.")
+    if decision == "deny_history_changed":
+        raise ValueError(f"The commit {commit} does not follow {was}. The history changed.")
+    git(it, "-C", folder, "push", f"--force-with-lease={ref}:{was}", "origin", f"{commit}:{ref}")
+    if decision_client.decide("verifyPush", remote() == commit) != "confirmed":
+        raise ValueError(f"The branch {branch} does not hold {commit} after the push.")
+
+
+def open_pull(it, branch, base, title, marker, body):
+    """Open a draft pull request, or find the one that an earlier try opened. The marker in the body shows whose it is."""
+    rows = json.loads(gh(it, "pr", "list", "--head", branch, "--state", "all", "--json", "number,state,body"))
+    decision = decision_client.decide(
+        "decideOpenPull",
+        {
+            "rowCount": len(rows),
+            "firstOpen": bool(rows) and rows[0]["state"] == "OPEN",
+            "markerMatches": bool(rows) and marker in rows[0]["body"],
+        },
+    )
+    if decision == "create":
+        url = gh(it, "pr", "create", "--draft", "--head", branch, "--base", base, "--title", title, "--body-file", "-", stdin=f"{body}\n\n{marker}\n")
+        return wait_for(it, int(url.strip().rsplit("/", 1)[1]), "change", "", "", 5)
+    if decision == "conflict_foreign":
+        raise ValueError(f"The branch {branch} has the pull request #{rows[0]['number']}, and this run did not open it.")
+    return pull(it, rows[0]["number"])
+
+
+def ready_facts(it, pr, head):
+    mergeable = pr["mergeable"] if pr["mergeable"] in ("mergeable", "conflicting", "unknown") else "other"
+    return {
+        "pullState": pr["state"], "sameHead": pr["head"] == head, "ci": pr["ci"],
+        "isFork": pr["fork"], "sameAuthor": pr["author"].lower() == it["account"].lower(),
+        "mergeable": mergeable, "isDraft": pr["draft"],
+    }
+
+
+def ready(it, number, head):
+    """Mark a pull request ready, when it is still the one that passed the checks and the review."""
+    pr = pull(it, number)
+    decision = decision_client.decide("decideReadyPull", ready_facts(it, pr, head))
+    reasons = {
+        "deny_not_open": f"it is {pr['state']}",
+        "deny_head_changed": f"its head is {pr['head'][:10]}, not {head[:10]}",
+        "deny_checks": f"the checks are {pr['ci']}",
+        "deny_not_owner": "it is not your pull request",
+        "deny_conflicting": f"it has a conflict with {pr['base']}",
+        "deny_merge_unknown": "GitHub did not give its merge state",
+    }
+    if decision in reasons:
+        raise ValueError(f"The pull request stays a draft: {reasons[decision]}.")
+    if decision == "mark_ready":
+        gh(it, "pr", "ready", str(number))
+    return {**pr, "draft": False}
+
+
+def merge_pr(it, number, head, base, since):
+    """Merge only the observed head. A retry after a lost response returns the original merge."""
+    pr = pull(it, number, for_merge=True)
+    decision = decision_client.decide("decideMergePull", {
+        **ready_facts(it, pr, head), "sameBase": pr["base"] == base,
+        "hasMerge": bool(pr["merge"]), "clean": pr["clean"],
+        "reviewOk": pr["decision"] in ("", "approved"), "threadsClear": pr["threads_clear"],
+        "reviewNeeded": review_needed(it["name"], number, head),
+    })
+    if decision == "already_merged":
+        return pr["merge"]
+    if decision != "merge":
+        raise ValueError({
+            "changed": "The owner, base or head differs from the expected pull request.",
+            "not_ready": f"Pull request is {pr['state']}, draft={pr['draft']}, checks={pr['ci']}, mergeable={pr['mergeable']}.",
+            "blocked": "GitHub merge status, reviews or unresolved threads prevent the merge.",
+            "review_needed": "The current commit needs a fresh review.",
+        }[decision])
+    if since and since != pr["print"]:
+        raise ValueError("The pull request changed since the watch checked it.")
+    # The server compares sha atomically with the head at the time of the write.
+    result = json.loads(gh(it, "api", f"repos/{it['repo']}/pulls/{number}/merge",
+                           "--method", "PUT", "-f", f"sha={head}"))
+    if result.get("merged") is not True or not result.get("sha"):
+        raise ValueError("GitHub did not confirm a merge commit.")
+    return result["sha"]
+
+
+def comment(it, number, marker, text):
+    """Post one comment. The marker is not shown on the page, and a second try finds it and posts nothing."""
+    present = any(marker in post["text"] and post["author"].lower() == it["account"].lower() for post in pull(it, number)["posts"])
+    if decision_client.decide("decideComment", present) == "post":
+        gh(it, "pr", "comment", str(number), "--body-file", "-", stdin=f"{marker}\n{text}\n")
+
+
+def reply(it, thread, marker, text, resolve):
+    """Answer a review thread, and close it when asked."""
+    ask = "query($id:ID!){node(id:$id){...on PullRequestReviewThread{isResolved pullRequest{repository{nameWithOwner}} comments(last:50){nodes{body}}}}}"
+    now = json.loads(gh(it, "api", "graphql", "-f", f"query={ask}", "-f", f"id={thread}"))["data"]["node"]
+    decision = decision_client.decide(
+        "decideReply",
+        {
+            "threadFound": now is not None,
+            "sameRepo": bool(now) and now["pullRequest"]["repository"]["nameWithOwner"].lower() == it["repo"].lower(),
+            "markerPresent": bool(now) and any(marker in row["body"] for row in now["comments"]["nodes"]),
+            "wantResolve": bool(resolve),
+            "alreadyResolved": bool(now) and bool(now["isResolved"]),
+        },
+    )
+    if decision == "deny_outside_repo":
+        raise ValueError("This thread is outside the registered repository.")
+    if decision in ("reply_only", "reply_and_resolve"):
+        say = "mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}"
+        gh(it, "api", "graphql", "-f", f"query={say}", "-f", f"id={thread}", "-F", "body=@-", stdin=f"{text}\n\n{marker}\n")
+    if decision in ("resolve_only", "reply_and_resolve"):
+        close = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}"
+        gh(it, "api", "graphql", "-f", f"query={close}", "-f", f"id={thread}")
+
+
+def folder_of(session):
+    """The folder that an agent worked in. The Claude Code client writes it after the ID. T3 Code knows it for a thread."""
+    if " " in session:
+        return session.split(" ", 1)[1]
+    path = json.loads(run([T3, "thread", "show", session, "--json", "--messages", "0"]))["thread"]["worktreePath"]
+    if not path:
+        raise ValueError(f"The thread {session} has no worktree.")
+    return path
+
+
+# The workflows
+
+def workflow_sources():
+    tool = OS / "tools/bloodflow"
+    library = b"".join(p.read_bytes() for p in sorted((tool / "lib").glob("*")) if p.is_file())
+    for file in sorted((tool / "workflows").glob("*.blood")):
+        source = library + file.read_bytes()
+        if file.stem == "snapshot-home":
+            # The publisher and its destination identity are part of the approval, even though they run outside Blood.
+            source += Path(snapshot.__file__).read_bytes() + home_config.snapshot_fingerprint(OS.parent, HOME)
+        yield file, f"files {hashlib.sha256(source).hexdigest()[:12]}"
+
+
+def install(corrects, workflows_only):
+    if not workflows_only:
+        run(["node", OS / "tools/decision/build.mjs"])
+        connect(HOME, "")
+    tool, flows = OS / "tools/bloodflow", str(OS / "bin/bloodflow")
+    client = ["node", str(tool / "clients/t3.mjs")]
+    models = ["--models", str(OS / "registry/models.json"), "--project", str(HOME)]
+    config = STORAGE / "config.json"
+    if not config.exists():
+        config.parent.mkdir(mode=0o700, exist_ok=True)
+        config.write_text(json.dumps({"agents": {"default": {"command": client + models}}, "messages": {"command": client}}, indent=2) + "\n")
+        print(f"Wrote {config}")
+    known = {row["name"] for row in json.loads(run([flows, "list"]))["workflows"]}
+    missed = set(corrects)
+    for file, text in workflow_sources():
+        seen = json.loads(run([flows, "inspect", file.stem]))["workflow"] if file.stem in known else {"versions": [], "corrections": []}
+        last = (seen["versions"] or [{"description": None}])[-1]
+        change = "no change, " if last["description"] == text else ""
+        if change:
+            last["active"] = last["number"] == seen["activeVersion"]
+        else:
+            # A correction is about one workflow, and a change of the library gives each workflow a new version.
+            own = ",".join(str(row["id"]) for row in seen["corrections"] if row["id"] in corrects)
+            missed -= {row["id"] for row in seen["corrections"]}
+            last = json.loads(run([flows, "add", file.stem, "--file", str(file), "--description", text, *(["--corrects", own] if own else [])]))["version"]
+        note = "active" if last["active"] else f"not active. Try it, then: {flows} approve {file.stem} --version {last['number']}"
+        print(f"{file.stem}: version {last['number']}, {change}{note}")
+    if missed:
+        raise ValueError(f"No new version corrects {', '.join(map(str, sorted(missed)))}. The number is wrong, or the workflow did not change. "
+                         f"For a version that is saved already: {flows} add WORKFLOW --file FILE --corrects NUMBER")
+
+
+COORDINATOR = {
+    "eval": "Check saved cases and judge workflow regressions",
+    "scorecard": "Compare workflow outcomes and corrections over two weeks",
+    "learn": "Record mistakes, review evidence and track prevention across projects",
+    "lessons": "Measure recurring corrections, agent results and workflow trials",
+    "inbox": "Capture a new idea or list the inbox", "decision": "Record a decision that needs an answer",
+    "decide": "Record an answer", "task": "Manage tasks, dependencies and proof", "dispatch": "Start approved work once",
+    "status": "Show projects, decisions and runs", "claim": "Own a project in this thread",
+    "handoff": "Transfer ownership and a note", "scope": "Limit a project to manual, read or all work",
+    "pause": "Pause a project or all projects", "resume": "Remove a project or global pause",
+    "limit": "Set the limit on simultaneous agents",
+}
+HOME_CLI = ["node", "--disable-warning=ExperimentalWarning", str(OS / "tools/home/cli.mjs")]
+
+
+def guard(name, mode="write"):
+    run([*HOME_CLI, "guard", name, mode])
+
+
+def publish_home(messages=None):
+    """Commit staged files when requested. Publish exactly local main through the approved workflow."""
+    def git(*args):
+        return run(["git", "-C", str(HOME), *args]).strip()
+
+    if (Path.cwd().resolve() != HOME or Path(git("rev-parse", "--show-toplevel")).resolve() != HOME
+            or git("branch", "--show-current") != "main"):
+        raise ValueError("Run this from the bettik-os checkout on main.")
+    guard("bettik-os")
+    if messages:
+        git("commit", *[arg for message in messages for arg in ("-m", message)])
+    local = git("rev-parse", "HEAD")
+    tree = git("rev-parse", local + "^{tree}")
+    try:
+        # snapshot-home reads every eligible file on disk. Give it only the committed
+        # tree so new drafts and changes after staging never enter this publication.
+        with tempfile.TemporaryDirectory(prefix="bettik-commit-") as tmp:
+            folder = Path(tmp).resolve()
+            isolated = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_CONFIG_SYSTEM": os.devnull, "GIT_ALLOW_PROTOCOL": "file"}
+            run(["git", "clone", "--quiet", "--shared", "--single-branch", "--no-tags", "--branch", "main",
+                 "--", str(HOME), str(folder)], env=isolated)
+            if run(["git", "-C", str(folder), "rev-parse", "HEAD"], env=isolated).strip() != local:
+                raise ValueError("Local main changed during publication.")
+            cfg_env = {**os.environ, "PERSONAL_HOME": str(folder)}
+            if "PERSONAL_HOME_CONFIG" not in cfg_env:
+                resolved_cfg = home_config.config_path(OS.parent, HOME)
+                if resolved_cfg is not None:
+                    cfg_env["PERSONAL_HOME_CONFIG"] = str(resolved_cfg)
+            result = json.loads(run([OS / "bin/bloodflow", "run", "snapshot-home", "--data", '{"project":"bettik-os"}'],
+                                    env=cfg_env))["run"]
+            if result["status"] != "completed":
+                raise ValueError(result.get("detail") or f"Inspect Bloodflow run {result['id']}.")
+            output = result["output"]
+            if output["status"] not in ("published", "unchanged") or output["tree"] != tree:
+                raise ValueError("The private snapshot does not match the committed files.")
+            return {"local": local, "run": result["id"], **output}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"Local commit {local}. Publication unconfirmed. {error} "
+                         f"After checking the cause, retry with {OS / 'bin/os'} push-home.") from None
+
+
+def main():
+    def show(value):
+        print(json.dumps(value))
+
+    for path in (HOME, PROJECTS, STORAGE, STORAGE / "config.json", STORAGE / "bloodflow.sqlite"):
+        check_personal(path)
+    if len(sys.argv) == 3 and sys.argv[1] == "task-file":
+        file = Path(sys.argv[2]).resolve()
+        check_personal(file)
+        if file.is_file():
+            try:
+                urls = run(["git", "-C", str(file.parent), "remote", "get-url", "--all", "origin"]).splitlines()
+            except ValueError:
+                urls = []
+            for url in urls:
+                github_repo(url)
+        if (file.exists() and not file.is_file()) or file.suffix != ".md":
+            raise ValueError("Use a Markdown file for the task.")
+        return show(str(file))
+    if sys.argv[1:] == ["storage"]:
+        return show({"home": str(HOME), "database": str(STORAGE)})
+    if len(sys.argv) > 1 and sys.argv[1] in COORDINATOR:
+        os.execvp("node", [*HOME_CLI, *sys.argv[1:]])
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def command(name, about, *names):
+        sub = commands.add_parser(name, help=about, description=about)
+        for arg in names:
+            sub.add_argument(arg)
+        return sub
+
+    for name, about in COORDINATOR.items():
+        command(name, about)
+    register = command("add", "Register a local Git checkout")
+    register.add_argument("path", type=Path)
+    register.add_argument("--name")
+    register.add_argument("--project", help="Attach a named checkout to an existing project")
+    setup = command("create", "Start a project with notes", "name")
+    setup.add_argument("--goal", default="")
+    setup.add_argument("--done", default="")
+    onboard = command("setup", "Set up a project for this T3 thread in the personal home", "name")
+    onboard.add_argument("--preview", action="store_true", help="Check ownership and selected checkouts without registering them")
+    onboard.add_argument("--repo", nargs=2, metavar=("ALIAS", "PATH"), action="append", default=[], help="A selected checkout. Repeat for each repository.")
+    onboard.add_argument("--goal", default="", help="Project goal for new notes")
+    onboard.add_argument("--done", default="", help="Observable completion criteria")
+    onboard.add_argument("--state", default="", help="Verified starting state")
+    onboard.add_argument("--next", action="append", default=[], help="First punchlist item. Repeat for more items.")
+    command("locate", "Find the project for a folder or worktree").add_argument("path", type=Path, nargs="?", default=Path.cwd())
+    command("list", "Show projects and registered checkouts").add_argument("--json", action="store_true")
+    lookup = command("skills", "List personal skills or print the local SKILL.md path for one name")
+    lookup.add_argument("name", nargs="?")
+    lookup.add_argument("--json", action="store_true")
+    command("doctor", "Check project paths, settings and notes").add_argument("--full", action="store_true")
+    mac = command("machine", "Check this Mac or assess capacity before a large build")
+    mac.add_argument("action", choices=("status", "preflight", "audit", "clean", "record", "history", "stale"),
+                     nargs="?", default="status",
+                     help="Check capacity, audit a checkout, record daily disk use or review stale caches")
+    mac.add_argument("target", nargs="?", help="Use the disk of a registered PROJECT or PROJECT:ALIAS")
+    mac.add_argument("path", nargs="?", help="For clean only, the exact relative cache path from the audit")
+    mac.add_argument("--confirm", help="Remove one approved cache using the code from its preview")
+    mac.add_argument("--json", action="store_true", help="Include all entries in machine-readable form")
+    command("backup", "Save a private snapshot of local history, notes and workflow state")
+    commit = command("commit-home", "Commit staged home files and publish their private GitHub snapshot")
+    commit.add_argument("-m", "--message", action="append", required=True, help="Commit message. Repeat for another paragraph.")
+    command("push-home", "Publish the current home commit without committing or including drafts")
+    snap = command("snapshot", "Preview the working files for the private GitHub snapshot").add_mutually_exclusive_group()
+    snap.add_argument("--paths", action="store_true", help="Include the changed paths in the preview")
+    snap.add_argument("--plist", action="store_true", help="Print the hourly macOS job definition without installing it")
+    snap.add_argument("--publish", action="store_true", help="Only from the approved snapshot-home workflow")
+    command("verify-backup", "Check a local backup without replacing anything", "path")
+    setup = command("install", "Connect this workspace to T3 Code and stage changed workflows")
+    setup.add_argument("--workflows-only", action="store_true", help="Stage changed versions without registering a T3 project")
+    setup.add_argument(
+        "--corrects", type=int, action="append", default=[], metavar="NUMBER", help="a correction of a run that the change is for")
+    command("project", "Print one project as JSON", "name")
+    for name in ("gh", "git"):
+        command(name, f"Run {name} as the GitHub account of a project", "name").add_argument("args", nargs=argparse.REMAINDER)
+    look = command("pr", "Print a pull request as JSON, now or after a wait", "name")
+    look.add_argument("number", type=int)
+    look.add_argument("--until", choices=["checks", "change"], help="wait for the end of the checks of --head, or for a change after --since")
+    look.add_argument("--head", default="")
+    look.add_argument("--since", default="")
+    look.add_argument("--minutes", type=float, default=45)
+    command("push", "Push one commit to one branch that did not move", "name", "folder", "branch", "was", "commit")
+    command("open-pr", "Open a draft pull request. The body comes from stdin", "name", "branch", "base", "title", "marker")
+    command("ready-pr", "Mark a pull request ready when its head did not change", "name", "number", "head")
+    merge = command("merge-pr", "Merge a ready pull request at the checked head", "name")
+    merge.add_argument("number", type=int)
+    merge.add_argument("head")
+    merge.add_argument("base")
+    merge.add_argument("--since", default="")
+    command("comment", "Post one comment from stdin", "name", "number", "marker")
+    command("reply", "Answer a review thread from stdin", "name", "thread", "marker").add_argument("--resolve", action="store_true")
+    command("folder", "Print the folder of an agent session", "session")
+    a = parser.parse_args()
+
+    if a.command == "add":
+        add(a.path, a.name, a.project)
+    elif a.command == "create":
+        create(a.name, a.goal, a.done)
+    elif a.command == "setup":
+        setup_project(a)
+    elif a.command == "locate":
+        show(locate(a.path))
+    elif a.command == "skills":
+        rows = skills.catalog(OS)
+        if a.name is not None:
+            entry = next((row for row in rows if row["name"] == a.name), None)
+            if entry is None:
+                raise ValueError("Unknown personal skill. Run os skills to list the available names.")
+            if a.json:
+                show(entry)
+            else:
+                print(entry["path"])
+        elif a.json:
+            show(rows)
+        else:
+            for row in rows:
+                print(row["group"], row["name"], sep="\t")
+    elif a.command == "list":
+        rows = catalog()
+        if a.json:
+            show(rows)
+        elif not rows:
+            print("No projects yet. Run os/bin/os create NAME or os/bin/os add PATH.")
+        else:
+            for row in rows:
+                if not any(item["name"] == row["name"] for item in row["repositories"]):
+                    print(row["name"], row.get("problem", row["folder"]), sep="\t")
+                for item in row["repositories"]:
+                    print(item["name"], item.get("problem") or item["checkout"], sep="\t")
+    elif a.command == "doctor":
+        doctor(a.full)
+        if a.full:
+            run(["node", OS / "tools/decision/build.mjs", "--check"])
+            home_config.load(OS.parent, HOME)
+            machine.limits(OS.parent, HOME)
+            maintenance.health(OS, STORAGE, T3, run, workflow_sources())
+    elif a.command == "machine":
+        for key in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+            os.environ.pop(key, None)
+        os.environ.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        if a.action == "clean":
+            import storage
+            if not a.target or not a.path:
+                mac.error("Use machine clean TARGET PATH to preview one cache.")
+            if a.confirm is not None:
+                guard(a.target)
+            result = storage.clean(machine_checkout(a.target), a.target, a.path, a.confirm)
+            if a.json:
+                return show(result)
+            print(f"{a.target}  {json.dumps(a.path)}  {machine.amount(result['allocatedBytes'])} allocated")
+            if result["removed"]:
+                return print("Removed. Check available space again with os machine.")
+            return print(f"Preview only. After approval for this exact cache, repeat with --confirm {result['confirm']}.")
+        if a.path is not None or a.confirm is not None:
+            mac.error("Only machine clean accepts a path or --confirm.")
+        if a.action in ("record", "history", "stale"):
+            if a.target is not None:
+                mac.error("This check is local to the Mac. Omit the target.")
+            if a.action == "stale":
+                import stale
+                report = stale.audit()
+                return show(report) if a.json else stale.describe(report)
+            import machine_history
+            if a.action == "record":
+                guard("bettik-os")
+            report = machine_history.history(STORAGE, HOME, a.action == "record")
+            return show(report) if a.json else machine_history.describe(report)
+        if a.action == "audit":
+            import storage
+            targets = [a.target] if a.target else [r["name"] for p in catalog() for r in p["repositories"]]
+            report = storage.audit(targets, machine_checkout, a.target, STORAGE)
+            return show(report) if a.json else storage.describe(report)
+        folder = machine_checkout(a.target) if a.target else HOME
+        report = machine.health(folder, machine.limits(OS.parent, HOME), full=a.action == "status")
+        show(report) if a.json else machine.describe(report)
+        if a.action == "preflight" and report["state"] == "stop":
+            raise SystemExit(1)
+    elif a.command == "backup":
+        show(maintenance.backup(HOME, STORAGE, run))
+    elif a.command in ("commit-home", "push-home"):
+        show(publish_home(a.message if a.command == "commit-home" else None))
+    elif a.command == "snapshot":
+        if a.plist:
+            return sys.stdout.buffer.write(snapshot.hourly_job(OS, HOME))
+        # Homebrew Git 2.54 can recreate .git/config during partial clone cleanup.
+        # Prefer Apple's Git for this command only. Leave custom Git wrappers first.
+        if sys.platform == "darwin" and shutil.which("git") == "/opt/homebrew/bin/git":
+            os.environ["PATH"] = "/usr/bin:" + os.environ["PATH"]
+        description = next(text for file, text in workflow_sources() if file.stem == "snapshot-home") if a.publish else None
+        show(snapshot.capture(HOME, STORAGE, publish=a.publish, description=description, paths=a.paths, installation=OS.parent))
+    elif a.command == "verify-backup":
+        show(maintenance.verify(Path(a.path)))
+    elif a.command == "install":
+        install(a.corrects, a.workflows_only)
+    elif a.command == "folder":
+        print(folder_of(a.session))
+    else:
+        it = project(a.name)
+        if a.command in ("push", "open-pr", "ready-pr", "merge-pr", "comment", "reply"):
+            guard(a.name)
+        if a.command == "project":
+            show(it)
+        elif a.command in ("gh", "git"):
+            if a.command == "gh":
+                read = a.args[:2] in (["pr", "view"], ["pr", "list"], ["run", "view"], ["run", "list"], ["pr", "checks"])
+            else:
+                read = a.args[:1] in (["fetch"], ["rev-parse"], ["status"], ["log"], ["diff"], ["show"], ["ls-remote"])
+            if not read:
+                guard(a.name)
+            wrapper_destination(it, a.command, a.args)
+            if a.command == "git":
+                if it["checkout"] == it["folder"]:
+                    raise ValueError("Select a registered checkout.")
+                folder = git_folder(it)
+                check_origin(folder, it["repo"])
+                args = ["git", "-C", folder, *a.args]
+            else:
+                args = ["gh", *a.args]
+            remote = a.command == "gh" or a.args[0] in ("fetch", "pull", "push", "ls-remote")
+            sys.exit(subprocess.run(args, env=as_account(it) if remote else None).returncode)
+        elif a.command == "pr":
+            show(wait_for(it, a.number, a.until, a.head, a.since, a.minutes) if a.until else {**pull(it, a.number), "late": False})
+        elif a.command == "push":
+            push(it, a.folder, a.branch, a.was, a.commit)
+        elif a.command == "open-pr":
+            show({**open_pull(it, a.branch, a.base, a.title, a.marker, sys.stdin.read()), "late": False})
+        elif a.command == "ready-pr":
+            show({**ready(it, a.number, a.head), "late": False})
+        elif a.command == "merge-pr":
+            print(merge_pr(it, a.number, a.head, a.base, a.since))
+        elif a.command == "comment":
+            comment(it, a.number, a.marker, sys.stdin.read())
+        elif a.command == "reply":
+            reply(it, a.thread, a.marker, sys.stdin.read(), a.resolve)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        raise SystemExit(str(error))

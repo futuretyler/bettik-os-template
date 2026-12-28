@@ -1,0 +1,9 @@
+.DS_Store
+.env
+.env.*
+__pycache__/
+work/projects/*/checkout
+work/projects/*/repos/*/checkout
+.audit/*.log
+/fleet/local.json
+/fleet/home.json

@@ -1,0 +1,159 @@
+namespace decision
+
+test "a saved result wins over a live driver and a forced retry" {
+    for force in [false, true] {
+        for read_only in [false, true] {
+            assert recover(Job { finished: true, driver: true, worker: true }, read_only, force) == .Collect
+            assert recover(Job { starting: true }, read_only, force) == .Wait
+            assert recover(Job { driver: true }, read_only, force) == .Wait
+            assert recover(Job { worker: true }, read_only, force) == .Wait
+        }
+    }
+    assert recover(Job {}, false, false) == .Inspect
+    assert recover(Job {}, true, false) == .Retry
+    assert recover(Job {}, false, true) == .Retry
+}
+
+// One reserved step, one competing run and one slot. A crash can happen
+// before the wrapper starts, while it runs, or between its receipt and SQLite.
+@derive(Copy, Eq, Hash)
+enum Checkpoint { Starting, Running, Published, Lost, Recorded }
+
+@derive(Copy, Eq, Hash)
+struct Attempt {
+    phase: Checkpoint = .Starting
+    read_only: bool
+    owner: Caller = .A
+    driver: Option<Caller> = .Some(.A)
+    force: bool = false
+    paused: bool = false
+    other: bool = false
+    retried: bool = false
+}
+
+fn Attempt.permitted(s: Attempt, actor: Caller) -> bool {
+    access(.All, if s.read_only { .Read } else { .Write }, actor != s.owner, s.paused) == .Allow
+}
+
+// An observer sees any live driver. The driver itself waits for the worker
+// and then decides what to do with either a receipt or a missing result.
+fn Attempt.reserved(s: Attempt) -> bool {
+    let job = Job {
+        driver: s.driver != .None, starting: s.phase == .Starting,
+        worker: s.phase == .Running, finished: s.phase == .Published || s.phase == .Recorded,
+    }
+    recover(job, s.read_only, false) == .Wait
+}
+
+@derive(Copy)
+enum Interruption {
+    Launch, Publish, LoseJob, LoseDriver, Claim(Caller, bool), Collect, Retry, Stop,
+    Handoff, Pause, Compete, Release,
+}
+
+struct Interruptions {}
+
+impl verify.Model<Attempt, Interruption> for Interruptions {
+    fn init(_m: Self, mut out: Vec<Attempt>) {
+        for read_only in [false, true] { out.push(Attempt { read_only }) }
+    }
+
+    fn actions(_m: Self, s: Attempt, mut out: Vec<Interruption>) {
+        if s.phase == .Recorded { return }
+        out.push(.Handoff)
+        out.push(.Pause)
+        if s.other { out.push(.Release) } else if !s.reserved() { out.push(.Compete) }
+        if s.phase == .Starting { out.push(.Launch) }
+        if s.phase == .Running { out.push(.Publish) }
+        if s.phase is .Starting | .Running { out.push(.LoseJob) }
+        if s.driver is .Some(actor) {
+            out.push(.LoseDriver)
+            if s.phase is .Lost | .Published {
+                let job = Job { finished: s.phase == .Published }
+                match recover(job, s.read_only, s.force) {
+                    .Collect => out.push(.Collect),
+                    .Inspect | .Wait => out.push(.Stop),
+                    .Retry => {
+                        let active: u32 = if s.other { 1 } else { 0 }
+                        if s.permitted(actor) && admit(s.read_only, !s.read_only, active, 1) == .Allow {
+                            out.push(.Retry)
+                        } else { out.push(.Stop) }
+                    },
+                }
+            }
+        } else {
+            for actor in [Caller.A, .B] {
+                if s.permitted(actor) {
+                    out.push(.Claim(actor, false))
+                    out.push(.Claim(actor, true))
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: Attempt, event: Interruption) -> Option<Attempt> {
+        let next = s
+        match event {
+            .Launch => next.phase = .Running,
+            .Publish => next.phase = .Published,
+            .LoseJob => next.phase = .Lost,
+            .LoseDriver | .Stop => { next.driver = .None; next.force = false },
+            .Claim(actor, force) => { next.driver = .Some(actor); next.force = force },
+            .Collect => next.phase = .Recorded,
+            .Retry => { next.phase = .Starting; next.retried = true; next.force = false },
+            .Handoff => next.owner = if s.owner == .A { .B } else { .A },
+            .Pause => next.paused = !s.paused,
+            .Compete => next.other = true,
+            .Release => next.other = false,
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: Attempt, mut broken: Vec<verify.FailureId>) {
+        if s.other && (s.phase is .Starting | .Running) {
+            broken.push(verify.FailureId.invariant("reserve", .Custom("simultaneous_jobs")))
+        }
+        if s.reserved() && (s.phase is .Published | .Recorded || (s.phase == .Lost && s.driver == .None)) {
+            broken.push(verify.FailureId.invariant("release", .Custom("leaked_slot")))
+        }
+        let choices: Vec<Interruption> = []
+        m.actions(s, mut choices)
+        for choice in choices {
+            match choice {
+                .Claim(actor, _) => if actor != s.owner || s.paused {
+                    broken.push(verify.FailureId.invariant("claim", .Custom("unauthorized_resume")))
+                },
+                .Retry => {
+                    if s.phase != .Lost || (!s.read_only && !s.force) {
+                        broken.push(verify.FailureId.invariant("retry", .Custom("duplicate_effect")))
+                    }
+                    if s.paused || s.driver != .Some(s.owner) {
+                        broken.push(verify.FailureId.invariant("retry", .Custom("stale_permission")))
+                    }
+                },
+                .Collect => if s.phase != .Published {
+                    broken.push(verify.FailureId.invariant("collect", .Custom("missing_receipt")))
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+test "recovery can collect after handoff or reclaim a lost job without double booking" {
+    let graph = verify.spec<Interruptions, Attempt, Interruption>(Interruptions {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let orphan = false
+    let collected = false
+    let retried = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.phase == .Running && s.driver == .None { orphan = true }
+            if s.phase == .Recorded && s.driver == .Some(.B) && !s.read_only && s.other && !s.retried { collected = true }
+            if s.phase == .Recorded && !s.read_only && s.retried { retried = true }
+        }
+    }
+    assert orphan
+    assert collected
+    assert retried
+}

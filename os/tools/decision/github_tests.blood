@@ -1,0 +1,117 @@
+namespace decision
+
+test "ci aggregation never treats paginated or pending checks as passed" {
+    assert check_run_state(.Completed, .Success) == .Passed
+    assert check_run_state(.Completed, .Neutral) == .Skipped
+    assert check_run_state(.Completed, .Skipped) == .Skipped
+    assert check_run_state(.Completed, .Other) == .Failed
+    assert check_run_state(.Other, .Success) == .Pending
+
+    assert status_context_state(.Success) == .Passed
+    assert status_context_state(.Pending) == .Pending
+    assert status_context_state(.Expected) == .Pending
+    assert status_context_state(.Other) == .Failed
+
+    assert aggregate_ci(false, false, true, true) == .Pending
+    assert aggregate_ci(true, true, true, false) == .Pending
+    assert aggregate_ci(false, true, true, false) == .Failed
+    assert aggregate_ci(false, false, true, false) == .Passed
+    assert aggregate_ci(false, false, false, false) == .Missing
+}
+
+test "polling stabilizes missing and stale checks and aborts after fault limit" {
+    assert poll_step(.Change, true, .Open, true, .Pending, 0, false) == PollResult { outcome: .Done, quiet: 0 }
+    assert poll_step(.Change, false, .Open, true, .Pending, 0, true) == PollResult { outcome: .Timeout, quiet: 0 }
+    assert poll_step(.Checks, false, .Merged, true, .Pending, 0, false) == PollResult { outcome: .Done, quiet: 0 }
+    assert poll_step(.Checks, false, .Open, true, .Passed, 0, false) == PollResult { outcome: .Continue, quiet: 1 }
+    assert poll_step(.Checks, false, .Open, true, .Passed, 1, false) == PollResult { outcome: .Done, quiet: 2 }
+    assert poll_step(.Checks, false, .Open, true, .Missing, 4, false) == PollResult { outcome: .Continue, quiet: 5 }
+    assert poll_step(.Checks, false, .Open, true, .Missing, 5, false) == PollResult { outcome: .Done, quiet: 6 }
+    assert poll_step(.Checks, false, .Open, false, .Pending, 5, false) == PollResult { outcome: .Done, quiet: 6 }
+    assert poll_step(.Checks, false, .Open, true, .Pending, 3, false) == PollResult { outcome: .Continue, quiet: 0 }
+
+    assert wait_fault_action(9, false) == .Retry
+    assert wait_fault_action(10, false) == .Abort
+    assert wait_fault_action(0, true) == .Abort
+    assert pull_mergeable_retry(.Open, .Unknown, 5)
+    assert !pull_mergeable_retry(.Open, .Unknown, 1)
+    assert !pull_mergeable_retry(.Merged, .Unknown, 5)
+}
+
+test "push protects base branch, rejects concurrent moves and history rewrites, and is idempotent" {
+    let base = PushFacts {
+        same_repo: true, valid_branch: true, valid_commit: true, valid_was: true,
+        is_base_branch: false, remote_matches_commit: false, remote_matches_was: true,
+        has_was: true, is_ancestor: true,
+    }
+    assert decide_push(base) == .Execute
+    assert decide_push(PushFacts { remote_matches_commit: true, remote_matches_was: false, ..base }) == .AlreadyComplete
+    assert decide_push(PushFacts { is_base_branch: true, ..base }) == .DenyBaseBranch
+    assert decide_push(PushFacts { remote_matches_was: false, ..base }) == .DenyBranchMoved
+    assert decide_push(PushFacts { is_ancestor: false, ..base }) == .DenyHistoryChanged
+    assert decide_push(PushFacts { has_was: false, is_ancestor: false, ..base }) == .Execute
+    assert decide_push(PushFacts { same_repo: false, ..base }) == .DenyWrongRepo
+    assert decide_push(PushFacts { valid_branch: false, ..base }) == .DenyInvalidBranch
+    assert decide_push(PushFacts { valid_commit: false, ..base }) == .DenyInvalidCommit
+    assert verify_push(true) == .Confirmed
+    assert verify_push(false) == .Unverified
+}
+
+test "open-pr, ready-pr, comment, reply and account boundaries preserve safety" {
+    assert decide_open_pull(0, false, false) == .Create
+    assert decide_open_pull(1, true, true) == .ReuseExisting
+    assert decide_open_pull(1, false, true) == .ConflictForeign
+    assert decide_open_pull(1, true, false) == .ConflictForeign
+    assert decide_open_pull(2, true, true) == .ConflictForeign
+
+    let ok_ready = ReadyFacts {
+        pull_state: .Open, same_head: true, ci: .Passed, is_fork: false,
+        same_author: true, mergeable: .Mergeable, is_draft: true,
+    }
+    assert decide_ready_pull(ok_ready) == .MarkReady
+    assert decide_ready_pull(ReadyFacts { is_draft: false, ..ok_ready }) == .AlreadyReady
+    assert decide_ready_pull(ReadyFacts { ci: .Missing, ..ok_ready }) == .MarkReady
+    assert decide_ready_pull(ReadyFacts { pull_state: .Closed, ..ok_ready }) == .DenyNotOpen
+    assert decide_ready_pull(ReadyFacts { same_head: false, ..ok_ready }) == .DenyHeadChanged
+    assert decide_ready_pull(ReadyFacts { ci: .Pending, ..ok_ready }) == .DenyChecks
+    assert decide_ready_pull(ReadyFacts { ci: .Failed, ..ok_ready }) == .DenyChecks
+    assert decide_ready_pull(ReadyFacts { is_fork: true, ..ok_ready }) == .DenyNotOwner
+    assert decide_ready_pull(ReadyFacts { same_author: false, ..ok_ready }) == .DenyNotOwner
+    assert decide_ready_pull(ReadyFacts { mergeable: .Conflicting, ..ok_ready }) == .DenyConflicting
+    assert decide_ready_pull(ReadyFacts { mergeable: .Unknown, ..ok_ready }) == .DenyMergeUnknown
+
+    assert decide_comment(false) == .Post
+    assert decide_comment(true) == .AlreadyPosted
+
+    assert decide_reply(false, true, false, true, false) == .DenyOutsideRepo
+    assert decide_reply(true, false, false, true, false) == .DenyOutsideRepo
+    assert decide_reply(true, true, false, true, false) == .ReplyAndResolve
+    assert decide_reply(true, true, false, false, false) == .ReplyOnly
+    assert decide_reply(true, true, true, true, false) == .ResolveOnly
+    assert decide_reply(true, true, true, true, true) == .Noop
+
+    assert account_boundary(true, false, true, true) == .DenyWorkBoundary
+    assert account_boundary(false, true, true, true) == .DenyWorkBoundary
+    assert account_boundary(false, false, false, true) == .DenyMissingConfig
+    assert account_boundary(false, false, true, true) == .Allow
+    assert post_trust(true, true, false)
+    assert !post_trust(true, false, true)
+    assert post_trust(false, false, true)
+    assert post_is_mine(true, true)
+    assert !post_is_mine(false, true)
+    assert include_review_post(false, true, false)
+    assert !include_review_post(false, false, false)
+}
+
+test "merge requires the same ready head, positive mergeability and current review evidence" {
+    let pr = ReadyFacts { pull_state: .Open, same_head: true, ci: .Passed, same_author: true, mergeable: .Mergeable }
+    assert decide_merge_pull(pr, true, false, true, true, true, false) == .Merge
+    assert decide_merge_pull(ReadyFacts { ci: .Missing, ..pr }, true, false, true, true, true, false) == .Merge
+    assert decide_merge_pull(ReadyFacts { mergeable: .Other, ..pr }, true, false, true, true, true, false) == .NotReady
+    assert decide_merge_pull(pr, true, false, true, true, true, true) == .ReviewNeeded
+    assert decide_merge_pull(pr, true, false, true, true, false, false) == .Blocked
+    assert decide_merge_pull(pr, false, false, true, true, true, false) == .Changed
+    let merged = ReadyFacts { pull_state: .Merged, ..pr }
+    assert decide_merge_pull(merged, true, true, false, false, false, false) == .AlreadyMerged
+    assert decide_merge_pull(merged, true, false, false, false, false, false) == .NotReady
+}

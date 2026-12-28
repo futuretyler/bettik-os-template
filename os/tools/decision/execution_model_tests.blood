@@ -1,0 +1,112 @@
+namespace decision
+
+// Two processes compete for one run. A driver can disappear while replaying
+// an open question, before the person answers, or after an answer is saved.
+@derive(Copy, Eq, Hash)
+struct RunCase {
+    status: RunStatus = .Running
+    driver: Option<Caller> = .None
+    interrupted: Option<Caller> = .None
+    pending: bool = false
+    answered: bool = false
+    reclaimed: bool = false
+    outcome: Option<RunStatus> = .None
+}
+
+@derive(Copy)
+enum RunMove { Claim(Caller), Interrupt, Submit(RunEvent) }
+
+struct Runs {}
+
+impl verify.Model<RunCase, RunMove> for Runs {
+    fn init(_m: Self, mut out: Vec<RunCase>) { out.push(RunCase {}) }
+
+    fn actions(_m: Self, s: RunCase, mut out: Vec<RunMove>) {
+        // Keep competing and late requests in the graph, including after the end.
+        for caller in [Caller.A, .B] {
+            if s.driver != .Some(caller) { out.push(.Claim(caller)) }
+        }
+        out.push(.Submit(.Cancel))
+        out.push(.Submit(.Answer))
+        if s.driver != .None {
+            out.push(.Interrupt)
+            out.push(.Submit(.Fault))
+            out.push(.Submit(.Wait))
+            if !s.pending {
+                for reply in [RunEvent.Completed, .Failed, .Unknown] { out.push(.Submit(reply)) }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: RunCase, e: RunMove) -> Option<RunCase> {
+        let next = s
+        let busy = s.driver != .None
+        match e {
+            .Interrupt => { next.interrupted = s.driver; next.driver = .None },
+            .Claim(caller) => if change_run(s.status, .Claim, busy, false) is .Set(status) {
+                next.status = status
+                next.driver = .Some(caller)
+                next.reclaimed = s.reclaimed || s.status == .Stuck
+            },
+            .Submit(event) => if change_run(s.status, event, busy, s.pending) is .Set(status) {
+                next.status = status
+                next.driver = .None
+                if event == .Wait { next.pending = true }
+                if event == .Answer { next.pending = false; next.answered = true }
+                match event {
+                    .Cancel | .Failed => next.outcome = .Some(.Failed),
+                    .Completed => next.outcome = .Some(.Completed),
+                    .Unknown => next.outcome = .Some(.Unknown),
+                    _ => {},
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: RunCase, mut broken: Vec<verify.FailureId>) {
+        let closed = s.outcome != .None
+        let busy = s.driver != .None
+        if terminal(s.status) != closed || (closed && s.outcome != .Some(s.status)) {
+            broken.push(verify.FailureId.invariant("settle", .Custom("wrong_end")))
+        }
+        if busy && s.status != .Running {
+            broken.push(verify.FailureId.invariant("claim", .Custom("inactive_driver")))
+        }
+        for request in [RunEvent.Claim, .Cancel] {
+            let change = change_run(s.status, request, busy, false)
+            if busy && change != .Busy {
+                broken.push(verify.FailureId.invariant("claim", .Custom("driver_replaced")))
+            }
+            if closed && change != .Conflict {
+                broken.push(verify.FailureId.invariant("settle", .Custom("reopened")))
+            }
+        }
+        for current in [false, true] {
+            let answer = change_run(s.status, .Answer, busy, current && s.pending)
+            let can_answer = s.status == .Waiting && s.pending && current
+            let expected: RunChange = if can_answer { .Set(.Running) } else { .Conflict }
+            if answer != expected {
+                broken.push(verify.FailureId.invariant("answer", .Custom("wrong_question")))
+            }
+        }
+    }
+}
+
+test "an interrupted run can change drivers, answer a question and finish after a fault" {
+    let graph = verify.spec<Runs, RunCase, RunMove>(Runs {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let replaced = false
+    let finished = false
+    let cancelled = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.interrupted == .Some(.A) && s.driver == .Some(.B) && s.pending { replaced = true }
+            if s.status == .Completed && s.answered && s.reclaimed && s.interrupted != .None { finished = true }
+            if s.outcome == .Some(.Failed) && s.pending && s.interrupted != .None { cancelled = true }
+        }
+    }
+    assert replaced
+    assert finished
+    assert cancelled
+}

@@ -1,0 +1,256 @@
+namespace decision
+
+// Bounded state-space model checking for the complete learning & correction lifecycle:
+// pending observation -> triage -> proposal -> approval -> shipment -> supersession
+// -> predating incident (must NOT reopen) -> genuine recurrence (MUST reopen)
+// -> workflow v2 -> v3 -> rollback to v2 -> incident on v2 reopens v2, never v3
+// -> duplicate evidence & replay trial isolation.
+
+@derive(Copy, Eq, Hash)
+enum ObsState { Absent, Pending, Recorded, Dismissed }
+
+@derive(Copy, Eq, Hash)
+enum FixSlot { None, Proposed, Approved, Shipped, Reopened, Superseded }
+
+fn FixSlot.as_state(s: FixSlot) -> ProposalState {
+    match s {
+        .None => .Proposed,
+        .Proposed => .Proposed,
+        .Approved => .Approved,
+        .Shipped => .Shipped,
+        .Reopened => .Reopened,
+        .Superseded => .Superseded,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+struct LearningWorld {
+    // Observation from a review: starts Pending, can only become Recorded via explicit Classify.
+    obs: ObsState = .Absent
+    // Count of confirmed distinct incidents (max 2 for boundedness)
+    confirmed_incidents: u32 = 0
+    // Non-workflow proposal (e.g. Verification layer)
+    code_fix: FixSlot = .None
+    // Workflow fixes for v2 and v3 to model rollback attribution
+    wf_v2: FixSlot = .None
+    wf_v3: FixSlot = .None
+    active_version: u32 = 1
+    // Invariant violation flags
+    violated_auto_confirm: bool = false
+    violated_dup_inflate: bool = false
+    violated_unapproved_ship: bool = false
+    violated_predating_reopen: bool = false
+    violated_rollback_attr: bool = false
+    violated_trial_contamination: bool = false
+}
+
+@derive(Copy)
+enum LearningMove {
+    ObservePending,
+    TriageConfirm,
+    TriageDismiss,
+    DuplicateEvent,
+    TrialEvidenceAttempt,
+    ProposeCodeFix,
+    ApproveCodeFix,
+    ShipCodeFix(bool), // has_proof
+    PredatingIncident,
+    PostShipRecurrence,
+    ShipWfV2,
+    ShipWfV3,
+    RollbackToV2,
+    WfRecurrenceOnActive,
+}
+
+struct LearningModel {}
+
+impl verify.Model<LearningWorld, LearningMove> for LearningModel {
+    fn init(_m: Self, mut out: Vec<LearningWorld>) {
+        out.push(LearningWorld {})
+    }
+
+    fn actions(_m: Self, s: LearningWorld, mut out: Vec<LearningMove>) {
+        if s.obs == .Absent { out.push(.ObservePending) }
+        if s.obs == .Pending {
+            out.push(.TriageConfirm)
+            out.push(.TriageDismiss)
+        }
+        if s.obs == .Recorded {
+            out.push(.DuplicateEvent)
+            out.push(.TrialEvidenceAttempt)
+        }
+        if s.obs == .Recorded && s.code_fix == .None { out.push(.ProposeCodeFix) }
+        if s.code_fix == .Proposed {
+            out.push(.ApproveCodeFix)
+            out.push(.ShipCodeFix(true))
+        }
+        if s.code_fix == .Approved {
+            out.push(.ShipCodeFix(false))
+            out.push(.ShipCodeFix(true))
+        }
+        if s.code_fix == .Shipped {
+            out.push(.PredatingIncident)
+            out.push(.PostShipRecurrence)
+        }
+        if s.obs == .Recorded && s.wf_v2 == .None { out.push(.ShipWfV2) }
+        if s.wf_v2 == .Shipped && s.wf_v3 == .None { out.push(.ShipWfV3) }
+        if s.wf_v3 == .Shipped && s.active_version == 3 { out.push(.RollbackToV2) }
+        if s.wf_v2 is .Shipped | .Superseded { out.push(.WfRecurrenceOnActive) }
+    }
+
+    fn step(_m: Self, s: LearningWorld, e: LearningMove) -> Option<LearningWorld> {
+        let next = s
+        match e {
+            .ObservePending => {
+                if post_signal(true, false, true, true, true, false, false) != .None {
+                    next.obs = .Pending
+                    if is_learning_evidence(false, .Pending, false) {
+                        next.violated_auto_confirm = true
+                    }
+                }
+            },
+            .TriageConfirm => {
+                if triage_finding(.Pending, false, .Classify, false) == .ConfirmPending {
+                    next.obs = .Recorded
+                    if next.confirmed_incidents < 2 { next.confirmed_incidents += 1 }
+                }
+            },
+            .TriageDismiss => {
+                if triage_finding(.Pending, false, .Dismiss, false) == .Dismiss {
+                    next.obs = .Dismissed
+                }
+            },
+            .DuplicateEvent => {
+                let d = record_event_action(true, true, true, true, true, true)
+                if d != .Reuse { next.violated_dup_inflate = true }
+            },
+            .TrialEvidenceAttempt => {
+                let a = attach_run_evidence(AttachFacts { has_run: true, run_found: true, is_trial: true })
+                if a != .TrialRejected || is_learning_evidence(true, .Recorded, true) {
+                    next.violated_trial_contamination = true
+                }
+            },
+            .ProposeCodeFix => {
+                let layer_ok = check_prevention_layer(.Verification, 3, false, false) == .Valid
+                let elig = proposal_eligibility(ProposalEligibilityFacts {
+                    layer: .Verification, has_target: true, has_confirmed_evidence: s.confirmed_incidents > 0,
+                    has_open_proposal: s.code_fix is .Proposed | .Approved,
+                })
+                if layer_ok && elig == .Eligible { next.code_fix = .Proposed }
+            },
+            .ApproveCodeFix => {
+                if decide_proposal_action(s.code_fix.as_state(), .Approve, false, false, false, false) == .Set(.Approved) {
+                    next.code_fix = .Approved
+                }
+            },
+            .ShipCodeFix(has_proof) => {
+                let t = decide_proposal_action(s.code_fix.as_state(), .Finish, false, false, true, has_proof)
+                if t == .Set(.Shipped) {
+                    if s.code_fix != .Approved || !has_proof { next.violated_unapproved_ship = true }
+                    next.code_fix = .Shipped
+                }
+            },
+            .PredatingIncident => {
+                if should_reopen_fix(ReopenFacts {
+                    state: s.code_fix.as_state(), has_shipped: true, same_category: true,
+                    target_in_scope: true, incident_after_shipped: false, incident_after_decision: false,
+                }) {
+                    next.violated_predating_reopen = true
+                    next.code_fix = .Reopened
+                }
+            },
+            .PostShipRecurrence => {
+                if should_reopen_fix(ReopenFacts {
+                    state: s.code_fix.as_state(), has_shipped: true, same_category: true,
+                    target_in_scope: true, incident_after_shipped: true, incident_after_decision: true,
+                }) {
+                    next.code_fix = .Reopened
+                }
+            },
+            .ShipWfV2 => {
+                // Only ships when approval_for == .Eligible
+                let c = Candidate { previous: false, unclassified: false, superseded: false, uncovered: false, required: 1, passed: 1 }
+                if approval_for(c) == .Eligible
+                    && decide_proposal_action(.Proposed, .BloodflowShip, true, false, false, false) == .Set(.Shipped) {
+                    next.wf_v2 = .Shipped
+                    next.active_version = 2
+                }
+            },
+            .ShipWfV3 => {
+                let c = Candidate { previous: false, unclassified: false, superseded: false, uncovered: false, required: 1, passed: 1 }
+                if approval_for(c) == .Eligible
+                    && decide_proposal_action(.Proposed, .BloodflowShip, true, false, false, false) == .Set(.Shipped) {
+                    if should_supersede_shipped(true, true, true, true, s.wf_v2.as_state()) {
+                        next.wf_v2 = .Superseded
+                    }
+                    next.wf_v3 = .Shipped
+                    next.active_version = 3
+                }
+            },
+            .RollbackToV2 => {
+                let c = Candidate { previous: true, unclassified: false, superseded: false, uncovered: false, required: 0, passed: 0 }
+                if approval_for(c) == .Rollback {
+                    next.active_version = 2
+                }
+            },
+            .WfRecurrenceOnActive => {
+                let has_v3 = s.wf_v3 is .Shipped | .Reopened | .Superseded
+                let reopen_v2 = should_reopen_fix(ReopenFacts {
+                    state: s.wf_v2.as_state(), has_shipped: true, same_category: true, target_in_scope: true,
+                    incident_after_shipped: true, incident_after_decision: true,
+                    is_workflow_fix: true, same_workflow: true, has_run_version: true,
+                    run_version: s.active_version, fix_version: 2,
+                    has_next_version: has_v3, next_version: if has_v3 { 3 } else { 0 },
+                })
+                let reopen_v3 = has_v3 && should_reopen_fix(ReopenFacts {
+                    state: s.wf_v3.as_state(), has_shipped: true, same_category: true, target_in_scope: true,
+                    incident_after_shipped: true, incident_after_decision: true,
+                    is_workflow_fix: true, same_workflow: true, has_run_version: true,
+                    run_version: s.active_version, fix_version: 3,
+                    has_next_version: false, next_version: 0,
+                })
+                if reopen_v2 {
+                    if s.active_version != 2 { next.violated_rollback_attr = true }
+                    next.wf_v2 = .Reopened
+                }
+                if reopen_v3 {
+                    if s.active_version != 3 { next.violated_rollback_attr = true }
+                    next.wf_v3 = .Reopened
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: LearningWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_auto_confirm { broken.push(verify.FailureId.invariant("learning", .Custom("auto_confirm"))) }
+        if s.violated_dup_inflate { broken.push(verify.FailureId.invariant("learning", .Custom("dup_inflate"))) }
+        if s.violated_unapproved_ship { broken.push(verify.FailureId.invariant("learning", .Custom("unapproved_ship"))) }
+        if s.violated_predating_reopen { broken.push(verify.FailureId.invariant("learning", .Custom("predating_reopen"))) }
+        if s.violated_rollback_attr { broken.push(verify.FailureId.invariant("learning", .Custom("rollback_attr"))) }
+        if s.violated_trial_contamination { broken.push(verify.FailureId.invariant("learning", .Custom("trial_contamination"))) }
+        if s.obs != .Recorded && (s.code_fix != .None || s.wf_v2 != .None) {
+            broken.push(verify.FailureId.invariant("learning", .Custom("proposal_without_evidence")))
+        }
+    }
+}
+
+test "learning lifecycle model verifies triage, approval, shipment, reopening and rollback attribution" {
+    let graph = verify.spec<LearningModel, LearningWorld, LearningMove>(LearningModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_reopened_code_fix = false
+    let saw_rollback_reopened_v2 = false
+    let saw_v3_untouched_on_rollback = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.code_fix == .Reopened { saw_reopened_code_fix = true }
+            if s.active_version == 2 && s.wf_v2 == .Reopened && s.wf_v3 == .Shipped {
+                saw_rollback_reopened_v2 = true
+                saw_v3_untouched_on_rollback = true
+            }
+        }
+    }
+    assert saw_reopened_code_fix
+    assert saw_rollback_reopened_v2
+    assert saw_v3_untouched_on_rollback
+}

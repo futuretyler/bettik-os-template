@@ -1,0 +1,122 @@
+namespace decision
+
+// Bounded state-space model checking for two-step cache cleanup safety:
+// preview generates a digest bound to the exact tree version; any file edit,
+// open file handle, Git tracking change or TOCTOU change must block removal.
+
+@derive(Copy, Eq, Hash)
+enum CacheVersion { V1, V2 }
+
+@derive(Copy, Eq, Hash)
+struct CleanWorld {
+    // Live cache state on disk
+    version: CacheVersion = .V1
+    in_use: bool = false
+    git_tracked: bool = false
+    protected_file: bool = false
+    removed: bool = false
+    // Preview digest recorded by operator
+    previewed: Option<CacheVersion> = .None
+    // Violation flags
+    violated_remove_without_confirm: bool = false
+    violated_remove_stale_preview: bool = false
+    violated_remove_in_use: bool = false
+    violated_remove_protected: bool = false
+}
+
+@derive(Copy)
+enum CleanMove {
+    Preview,
+    EditCache,
+    ToggleInUse,
+    ToggleGitTracked,
+    ToggleProtectedFile,
+    // Confirm removal; bool = race/change during removal
+    ConfirmRemove(bool),
+}
+
+struct CacheCleanModel {}
+
+impl verify.Model<CleanWorld, CleanMove> for CacheCleanModel {
+    fn init(_m: Self, mut out: Vec<CleanWorld>) {
+        out.push(CleanWorld {})
+    }
+
+    fn actions(_m: Self, s: CleanWorld, mut out: Vec<CleanMove>) {
+        if s.removed { return }
+        out.push(.Preview)
+        if s.version == .V1 { out.push(.EditCache) }
+        out.push(.ToggleInUse)
+        out.push(.ToggleGitTracked)
+        out.push(.ToggleProtectedFile)
+        if s.previewed != .None {
+            out.push(.ConfirmRemove(false))
+            out.push(.ConfirmRemove(true))
+        }
+    }
+
+    fn step(_m: Self, s: CleanWorld, e: CleanMove) -> Option<CleanWorld> {
+        let next = s
+        match e {
+            .Preview => {
+                let d = decide_cache_clean(CacheCleanFacts {
+                    path_eligible: true,
+                    has_confirm: false,
+                    confirm_matches: false,
+                    idle_check_ok: true,
+                    in_use: s.in_use,
+                    git_protected_before: s.git_tracked,
+                    tree_protected: s.protected_file,
+                })
+                if d == .Preview { next.previewed = .Some(s.version) }
+                if d == .Remove { next.violated_remove_without_confirm = true }
+            },
+            .EditCache => next.version = .V2,
+            .ToggleInUse => next.in_use = !s.in_use,
+            .ToggleGitTracked => next.git_tracked = !s.git_tracked,
+            .ToggleProtectedFile => next.protected_file = !s.protected_file,
+            .ConfirmRemove(raced) => {
+                let d = decide_cache_clean(CacheCleanFacts {
+                    path_eligible: true,
+                    has_confirm: true,
+                    confirm_matches: s.previewed == .Some(s.version),
+                    idle_check_ok: true,
+                    in_use: s.in_use,
+                    git_protected_before: s.git_tracked,
+                    git_protected_after: s.git_tracked,
+                    tree_protected: s.protected_file,
+                    tree_changed_during_remove: raced,
+                })
+                if d == .Remove {
+                    if s.previewed != .Some(s.version) || raced { next.violated_remove_stale_preview = true }
+                    if s.in_use { next.violated_remove_in_use = true }
+                    if s.git_tracked || s.protected_file { next.violated_remove_protected = true }
+                    next.removed = true
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CleanWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_remove_without_confirm { broken.push(verify.FailureId.invariant("clean", .Custom("no_confirm"))) }
+        if s.violated_remove_stale_preview { broken.push(verify.FailureId.invariant("clean", .Custom("stale_preview"))) }
+        if s.violated_remove_in_use { broken.push(verify.FailureId.invariant("clean", .Custom("in_use"))) }
+        if s.violated_remove_protected { broken.push(verify.FailureId.invariant("clean", .Custom("protected"))) }
+    }
+}
+
+test "cache cleanup model verifies preview binding, idleness, git protection and TOCTOU safety" {
+    let graph = verify.spec<CacheCleanModel, CleanWorld, CleanMove>(CacheCleanModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_removed = false
+    let saw_stale_blocked = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.removed { saw_removed = true }
+            if !s.removed && s.previewed == .Some(.V1) && s.version == .V2 { saw_stale_blocked = true }
+        }
+    }
+    assert saw_removed
+    assert saw_stale_blocked
+}

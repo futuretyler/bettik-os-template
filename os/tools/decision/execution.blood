@@ -1,0 +1,121 @@
+namespace decision
+
+// SQLite persists these states. An interrupted run is a Running row whose
+// driver died. Claiming it preserves the workflow version and step history.
+@derive(Copy, Eq, Hash)
+enum RunStatus { Running, Waiting, Stuck, Completed, Failed, Unknown }
+
+@derive(Copy, Eq)
+enum RunEvent { Claim, Answer, Cancel, Fault, Wait, Completed, Failed, Unknown }
+
+@derive(Copy, Eq)
+enum RunChange { Set(RunStatus), Busy, Conflict }
+
+// A trial needs a definite outcome from the same workflow. Unknown is
+// terminal for the trial itself but cannot serve as the source of another.
+fn initial_run(source: Option<RunStatus>, same_workflow: bool) -> RunChange {
+    if source is .Some(status) {
+        if !same_workflow || !(status is .Completed | .Failed) { return .Conflict }
+    }
+    .Set(.Running)
+}
+
+fn terminal(status: RunStatus) -> bool {
+    status is .Completed | .Failed | .Unknown
+}
+
+// Claim and Cancel compete with a live driver. The remaining internal events
+// come from the driver after it has claimed the run.
+fn change_run(status: RunStatus, event: RunEvent, busy: bool, current_question: bool) -> RunChange {
+    if terminal(status) { return .Conflict }
+    if busy && (event is .Claim | .Cancel) { return .Busy }
+    if status != .Running && !(event is .Claim | .Cancel | .Answer) { return .Conflict }
+    match event {
+        .Claim => .Set(.Running),
+        .Answer => if status == .Waiting && current_question { .Set(.Running) } else { .Conflict },
+        .Cancel => .Set(.Failed),
+        .Fault => .Set(.Stuck),
+        .Wait => .Set(.Waiting),
+        .Completed => .Set(.Completed),
+        .Failed => .Set(.Failed),
+        .Unknown => .Set(.Unknown),
+    }
+}
+
+@derive(Copy, Eq)
+enum ProgramReply { BadInput, Step, Done, Failed }
+
+@derive(Copy, Eq)
+enum RunMode { Prepare, Live, Trial }
+
+@derive(Copy, Eq)
+enum ReplyAction { Create, InvalidInput, Drift, Request, Completed, Failed, Unknown }
+
+// A workflow replays its history on each invocation. It must consume every
+// saved result and request the exact open step before the host can continue.
+fn on_reply(reply: ProgramReply, mode: RunMode, consumed: u32, recorded: u32,
+            open: bool, same_request: bool) -> ReplyAction {
+    if mode == .Prepare { return if reply == .BadInput { .InvalidInput } else { .Create } }
+    if reply == .BadInput { return if mode == .Trial { .Unknown } else { .Failed } }
+    if consumed != recorded || (open && (reply != .Step || !same_request)) { return .Drift }
+    match reply {
+        .Done => .Completed,
+        .Step => .Request,
+        .BadInput | .Failed => .Failed,
+    }
+}
+
+@derive(Copy, Eq)
+enum StepKind { Command, Agent, Write, Message, Ask, Sleep }
+
+@derive(Copy)
+struct StepFacts {
+    open: bool = false
+    trial: bool = false
+    matched: bool = false
+    read_only: bool = false
+    restricted: bool = false
+    fresh: bool = false
+    foreign_session: bool = false
+}
+
+@derive(Copy, Eq)
+enum StepAction {
+    Wait, Write, Sleep, Launch, Attach, Reuse, Simulate, SimulateMessage,
+    MissingAnswer, Unsafe, MissingCommand, Unrestricted, NeedFresh, ForeignSession, Deliver
+}
+
+fn plan_step(kind: StepKind, facts: StepFacts) -> StepAction {
+    if facts.trial {
+        if facts.matched { return .Reuse }
+        if kind is .Write | .Sleep { return .Simulate }
+        if kind == .Message { return .SimulateMessage }
+        if kind == .Ask { return .MissingAnswer }
+        if !facts.read_only { return .Unsafe }
+        if kind == .Command { return .MissingCommand }
+        if !facts.restricted { return .Unrestricted }
+        if !facts.fresh { return .NeedFresh }
+        if facts.foreign_session { return .ForeignSession }
+    }
+    match kind {
+        .Ask => .Wait,
+        .Write => .Write,
+        .Sleep => .Sleep,
+        .Message => .Deliver,
+        .Command | .Agent => if facts.open { .Attach } else { .Launch },
+    }
+}
+
+@derive(Copy, Eq)
+enum JobAction { Collect, Retry, Inspect, Exhausted }
+
+// The host reports a finished job or a missing result after waiting. A
+// forced resume never authorizes repetition of the next step in the run.
+fn after_job(finished: bool, read_only: bool, open: bool, force: bool, retried: bool) -> JobAction {
+    if retried && !finished { return .Exhausted }
+    match recover(Job { finished }, read_only, open && force) {
+        .Collect => .Collect,
+        .Retry => .Retry,
+        .Wait | .Inspect => .Inspect,
+    }
+}

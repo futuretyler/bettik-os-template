@@ -1,0 +1,80 @@
+namespace decision
+
+@derive(Copy, Eq)
+enum MessageAction { NoAddress, NoClient, Launch, Attach }
+
+// The client config may have changed since a crashed driver saved this step.
+// An open message can already have reached its destination.
+fn plan_message(addressed: bool, client: bool, open: bool) -> MessageAction {
+    if !addressed { return .NoAddress }
+    if open { return .Attach }
+    if !client { return .NoClient }
+    .Launch
+}
+
+@derive(Copy, Eq)
+enum ThreadAction { Unavailable, Blocked, Wait, Send }
+
+// T3 would take the message as the answer to an open question. Only the
+// original send may wait, for up to sixty three-minute pauses.
+fn check_thread(known: bool, pending: bool, retry: bool, pauses: u32) -> ThreadAction {
+    if !known { return .Unavailable }
+    if !pending { return .Send }
+    if retry || pauses >= 60 { return .Blocked }
+    .Wait
+}
+
+@derive(Copy, Eq, Hash)
+enum Delivery { Ineligible, Missed, Sending, Uncertain, Sent }
+
+fn delivery_result(finished: bool, code: u32, late: bool) -> Delivery {
+    if !finished || late || code == 75 { return .Uncertain }
+    if code == 0 { .Sent } else { .Missed }
+}
+
+// The sender can outlive its driver. A live driver owns its receipt until
+// it commits. Once it dies, a surviving job can still publish an exit code.
+fn sending_status(job: Job, code: u32) -> Delivery {
+    if job.driver { return .Sending }
+    if job.finished { return delivery_result(true, code, false) }
+    if job.worker || job.starting { .Sending } else { .Uncertain }
+}
+
+// Only an unsuccessful original message to a real caller can be redelivered.
+// Receipts never replace the result recorded by the workflow.
+fn delivery_status(trial: bool, addressed: bool, failed: bool, uncertain: bool,
+                   receipt: Option<Delivery>, job: Job, code: u32) -> Delivery {
+    if trial || !addressed || !failed { return .Ineligible }
+    match receipt {
+        .None => if uncertain { .Uncertain } else { .Missed },
+        .Some(.Sending) => sending_status(job, code),
+        .Some(status) => status,
+    }
+}
+
+@derive(Copy, Eq)
+enum Redelivery { Invalid, Absent, AlreadySent, Busy, Check, Confirm, MissingClient, Send }
+
+fn redeliver(status: Delivery, confirm_sent: bool, confirm_unsent: bool, client: bool) -> Redelivery {
+    if confirm_sent && confirm_unsent { return .Invalid }
+    match status {
+        .Ineligible => .Absent,
+        .Sent => .AlreadySent,
+        .Sending => .Busy,
+        .Missed | .Uncertain => {
+            if confirm_sent { return .Confirm }
+            if status == .Uncertain && !confirm_unsent { return .Check }
+            if client { .Send } else { .MissingClient }
+        },
+    }
+}
+
+// Confirmation is a single durable decision. It never reserves a sender.
+fn receipt_for(action: Redelivery) -> Option<Delivery> {
+    match action {
+        .Send => .Some(.Sending),
+        .Confirm | .AlreadySent => .Some(.Sent),
+        .MissingClient => .Some(.Missed),
+        .Invalid | .Absent | .Busy | .Check => .None,
+    }
+}

@@ -1,0 +1,46 @@
+namespace decision
+
+test "machine limits and preflight enforce most-restrictive-wins worker caps" {
+    assert machine_limits_valid(true, true, true, 10, 30, 2, false) == .Allow
+    assert machine_limits_valid(true, true, true, 10, 30, 2, true) == .DenySymlink
+    assert machine_limits_valid(true, false, true, 10, 30, 2, false) == .DenyInvalidValues
+    assert machine_limits_valid(true, true, false, 10, 30, 2, false) == .DenyInvalidValues
+    assert machine_limits_valid(true, true, true, 30, 30, 2, false) == .DenyInvalidRange
+    assert machine_limits_valid(false, true, true, 10, 30, 2, false) == .DenyInvalidRange
+
+    assert machine_preflight(false, false, .Normal, 2) == PreflightResult { state: .Ready, workers: 2 }
+    assert machine_preflight(false, true, .Normal, 4) == PreflightResult { state: .Caution, workers: 1 }
+    assert machine_preflight(false, false, .Warning, 4) == PreflightResult { state: .Caution, workers: 1 }
+    assert machine_preflight(false, false, .Unknown, 4) == PreflightResult { state: .Caution, workers: 1 }
+    assert machine_preflight(true, true, .Normal, 4) == PreflightResult { state: .Stop, workers: 0 }
+    assert machine_preflight(false, false, .Critical, 4) == PreflightResult { state: .Stop, workers: 0 }
+}
+
+test "cache cleanup gate requires exact confirmation, idleness and unchanged metadata" {
+    assert cache_path_eligible(true, true, true, false, false)
+    assert !cache_path_eligible(false, true, true, false, false)
+    assert !cache_path_eligible(true, true, true, true, false)
+    assert !cache_path_eligible(true, true, true, false, true)
+
+    assert cache_entry_protection(CacheEntryFacts {}) == .Clean
+    assert cache_entry_protection(CacheEntryFacts { same_device: false }) == .OtherOwnerOrVolume
+    assert cache_entry_protection(CacheEntryFacts { is_nested_repo: true }) == .NestedRepo
+    assert cache_entry_protection(CacheEntryFacts { is_manifest: true }) == .Manifest
+    assert cache_entry_protection(CacheEntryFacts { is_protected_data: true }) == .ProtectedData
+    assert cache_entry_protection(CacheEntryFacts { is_plain_single_link_file: false }) == .LinkOrSpecial
+    assert cache_entry_protection(CacheEntryFacts { is_git_tracked: true }) == .GitTracked
+    assert cache_entry_protection(CacheEntryFacts { is_git_ignored: false }) == .NotGitIgnored
+
+    let ok = CacheCleanFacts {
+        path_eligible: true, has_confirm: true, confirm_matches: true, idle_check_ok: true,
+    }
+    assert decide_cache_clean(ok) == .Remove
+    assert decide_cache_clean(CacheCleanFacts { has_confirm: false, ..ok }) == .Preview
+    assert decide_cache_clean(CacheCleanFacts { confirm_matches: false, ..ok }) == .DenyConfirmMismatch
+    assert decide_cache_clean(CacheCleanFacts { in_use: true, ..ok }) == .DenyInUse
+    assert decide_cache_clean(CacheCleanFacts { idle_check_ok: false, ..ok }) == .DenyIdleCheckFailed
+    assert decide_cache_clean(CacheCleanFacts { git_protected_before: true, ..ok }) == .DenyProtected
+    assert decide_cache_clean(CacheCleanFacts { git_protected_after: true, ..ok }) == .DenyProtectedAfterRecheck
+    assert decide_cache_clean(CacheCleanFacts { tree_changed_during_remove: true, ..ok }) == .DenyChangedDuringRemove
+    assert decide_cache_clean(CacheCleanFacts { path_eligible: false, ..ok }) == .DenyPath
+}

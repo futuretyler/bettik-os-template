@@ -1,0 +1,151 @@
+namespace decision
+
+test "signals admit only trusted external findings and exclude trials" {
+    assert post_signal(true, false, true, true, true, false, false) == .HumanReview
+    assert post_signal(true, false, true, true, false, true, true) == .AgentReview
+    assert post_signal(false, false, true, true, true, false, false) == .None
+    assert post_signal(true, true, true, true, true, false, false) == .None
+    assert post_signal(true, false, false, true, true, false, false) == .None
+    assert post_signal(true, false, true, false, true, false, false) == .None
+    assert post_signal(true, false, true, true, false, false, false) == .None
+
+    assert review_finding_signal(true, .Blocker) == .AgentReview
+    assert review_finding_signal(true, .Nit) == .AgentReview
+    assert review_finding_signal(false, .Blocker) == .None
+    assert review_finding_signal(true, .Other) == .None
+
+    assert settled_signal(.ReviewTask, false, .Completed, true, true, true) == .AgentReview
+    assert settled_signal(.VerifyDeploy, false, .Completed, true, true, true) == .AfterMerge
+    assert settled_signal(.VerifyDeploy, true, .Completed, true, true, true) == .None
+    assert settled_signal(.ReviewTask, false, .Failed, true, true, true) == .None
+    assert settled_signal(.BuildPr, false, .Completed, true, true, true) == .None
+}
+
+test "evidence attachment rejects replay trials and duplicate events cannot inflate counts" {
+    assert attach_run_evidence(AttachFacts {}) == .None
+    assert attach_run_evidence(AttachFacts { has_step: true }) == .StepNeedsRun
+    assert attach_run_evidence(AttachFacts { has_run: true, run_found: false }) == .UnknownRun
+    assert attach_run_evidence(AttachFacts { has_run: true, run_found: true, is_trial: true }) == .TrialRejected
+    assert attach_run_evidence(AttachFacts { has_run: true, run_found: true, has_target: false }) == .MissingTarget
+    assert attach_run_evidence(AttachFacts { has_run: true, run_found: true, has_target: true, same_target: false }) == .TargetMismatch
+    assert attach_run_evidence(AttachFacts {
+        has_run: true, run_found: true, has_target: true, same_target: true, has_step: true, step_found: false,
+    }) == .MissingStep
+    assert attach_run_evidence(AttachFacts {
+        has_run: true, run_found: true, has_target: true, same_target: true, has_step: true, step_found: true,
+    }) == .Attach
+
+    assert record_event_action(false, false, false, false, false, false) == .Create
+    assert record_event_action(true, true, true, true, true, true) == .Reuse
+    assert record_event_action(true, true, false, true, true, true) == .Conflict
+}
+
+test "triage keeps pending findings unconfirmed until classified and protects checked items" {
+    assert triage_finding(.Pending, false, .Classify, false) == .ConfirmPending
+    assert triage_finding(.Pending, false, .Dismiss, false) == .Dismiss
+    assert triage_finding(.Recorded, false, .Classify, false) == .TagExisting
+    assert triage_finding(.Recorded, false, .Classify, true) == .ExtraFieldsRejected
+    assert triage_finding(.Recorded, true, .Classify, false) == .AlreadyChecked
+    assert triage_finding(.Dismissed, false, .Classify, false) == .AlreadyChecked
+    assert finding_needs_triage(.Pending, false)
+    assert finding_needs_triage(.Recorded, false)
+    assert !finding_needs_triage(.Recorded, true)
+    assert !finding_needs_triage(.Dismissed, false)
+}
+
+test "prevention layer requires every stronger layer to be skipped in order" {
+    assert check_prevention_layer(.Codebase, 0, false, false) == .Valid
+    assert check_prevention_layer(.Codebase, 1, false, false) == .UnexpectedSkip
+    assert check_prevention_layer(.Verification, 0, false, false) == .MissingSkip(.Codebase)
+    assert check_prevention_layer(.Verification, 1, false, false) == .MissingSkip(.StaticAnalysis)
+    assert check_prevention_layer(.Verification, 3, false, false) == .Valid
+    assert check_prevention_layer(.Verification, 19, false, false) == .UnexpectedSkip
+    assert check_prevention_layer(.Prose, 15, false, false) == .Valid
+    assert check_prevention_layer(.Prose, 15, true, false) == .UnexpectedSkip
+    assert check_prevention_layer(.Prose, 15, false, true) == .UnexpectedSkip
+}
+
+test "proposals enforce eligibility, approval, proof and workflow shipping rules" {
+    assert proposal_eligibility(ProposalEligibilityFacts {
+        layer: .Codebase, has_target: true, has_confirmed_evidence: true,
+    }) == .Eligible
+    assert proposal_eligibility(ProposalEligibilityFacts {
+        layer: .Bloodflow, has_target: true, has_workflow: true, has_version: true,
+        version_approved: true, has_linked_correction: true, has_confirmed_evidence: true,
+    }) == .AlreadyApproved
+    assert proposal_eligibility(ProposalEligibilityFacts {
+        layer: .Bloodflow, has_target: true, has_workflow: true, has_version: true,
+        has_linked_correction: false, has_confirmed_evidence: true,
+    }) == .NeedLinkedCorrection
+
+    assert decide_proposal_action(.Proposed, .Finish, false, false, true, true) == .NeedsApproval
+    assert decide_proposal_action(.Approved, .Finish, false, false, true, false) == .MissingProof
+    assert decide_proposal_action(.Approved, .Finish, false, false, false, true) == .MissingRef
+    assert decide_proposal_action(.Approved, .Finish, true, false, true, true) == .BloodflowOnlyShip
+    assert decide_proposal_action(.Approved, .Finish, false, false, true, true) == .Set(.Shipped)
+    assert decide_proposal_action(.Proposed, .Approve, true, false, false, false) == .UseBloodflowApprove
+    assert decide_proposal_action(.Proposed, .Approve, false, false, false, false) == .Set(.Approved)
+    assert decide_proposal_action(.Proposed, .BloodflowShip, true, false, false, false) == .Set(.Shipped)
+    assert decide_proposal_action(.Reopened, .Defer, false, true, false, false) == .Set(.Deferred)
+    assert decide_proposal_action(.Reopened, .Reject, false, false, false, false) == .MissingReason
+    assert decide_proposal_action(.Shipped, .Reject, false, true, false, false) == .AlreadyDecided
+}
+
+test "reopening ignores predating incidents and attributes rolled-back workflow versions accurately" {
+    let base = ReopenFacts {
+        state: .Shipped, has_shipped: true, same_category: true, target_in_scope: true,
+        incident_after_shipped: true, incident_after_decision: true,
+    }
+    assert should_reopen_fix(base)
+    assert !should_reopen_fix(ReopenFacts { incident_after_shipped: false, ..base })
+    assert !should_reopen_fix(ReopenFacts { incident_after_decision: false, ..base })
+    assert !should_reopen_fix(ReopenFacts { state: .Superseded, ..base })
+    assert !should_reopen_fix(ReopenFacts { state: .Reopened, ..base })
+
+    // Rollback from v3 to v2: v2 (superseded) reopens on v2 recurrence, v3 does not.
+    assert should_reopen_fix(ReopenFacts {
+        state: .Superseded, is_workflow_fix: true, same_workflow: true,
+        has_run_version: true, run_version: 2, fix_version: 2, has_next_version: true, next_version: 3,
+        ..base
+    })
+    assert !should_reopen_fix(ReopenFacts {
+        state: .Shipped, is_workflow_fix: true, same_workflow: true,
+        has_run_version: true, run_version: 2, fix_version: 3, has_next_version: false, next_version: 0,
+        ..base
+    })
+    // v3 reopens on v3 recurrence; v2 does not because run_version >= next_version (3).
+    assert !should_reopen_fix(ReopenFacts {
+        state: .Superseded, is_workflow_fix: true, same_workflow: true,
+        has_run_version: true, run_version: 3, fix_version: 2, has_next_version: true, next_version: 3,
+        ..base
+    })
+    assert should_reopen_fix(ReopenFacts {
+        state: .Shipped, is_workflow_fix: true, same_workflow: true,
+        has_run_version: true, run_version: 3, fix_version: 3, has_next_version: false, next_version: 0,
+        ..base
+    })
+}
+
+test "thresholds, closures, scorecard buckets and replay isolation agree" {
+    assert !is_recurring(1) && is_recurring(2)
+    assert !workflow_flagged(2) && workflow_flagged(3)
+    assert class_needs_attention(true, 0) && class_needs_attention(false, 2) && !class_needs_attention(false, 1)
+    assert finding_closed_by_fix(true, true, false, false, true)
+    assert !finding_closed_by_fix(true, true, true, false, true)
+    assert finding_closed_by_fix(true, true, true, true, true)
+    assert !is_learning_evidence(true, .Recorded, true)
+    assert !is_learning_evidence(false, .Pending, true)
+    assert is_learning_evidence(false, .Recorded, true)
+    assert !scorecard_repeat_after_fix(true, true, true, false, false, false, 0, 0)
+    assert scorecard_incident_bucket(true, true) == .AfterMerge
+    assert scorecard_incident_bucket(false, true) == .BeforeMerge
+    assert scorecard_incident_bucket(false, false) == .Other
+    assert lesson_priority(true, false, false, 0) == 0
+    assert lesson_priority(false, true, false, 0) == 1
+    assert lesson_priority(false, false, true, 0) == 2
+    assert lesson_priority(false, false, false, 1) == 3
+    assert lesson_priority(false, false, false, 0) == 4
+    assert can_record_retest(true, false, true) == .Record
+    assert can_record_retest(true, true, true) == .UseEvalJudge
+    assert can_record_retest(false, false, true) == .UnconfirmedFinding
+}

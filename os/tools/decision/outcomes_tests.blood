@@ -1,0 +1,72 @@
+namespace decision
+
+test "only completed runs with an accepted workflow result can advance a task" {
+    let non_completed = [RunStatus.Running, .Waiting, .Stuck, .Failed, .Unknown]
+    let workflows = [Workflow.ReviewTask, .VerifyDeploy, .PrReview, .PrWatch, .BuildPr, .Other]
+    let all_pass = Outcome { status: .Pass, verdict: .Approve, state: .Merged }
+    let all_verified = Outcome { status: .Pass, verdict: .Verified, state: .Merged }
+
+    for status in non_completed {
+        for workflow in workflows {
+            assert !workflow_advances(workflow, status, all_pass)
+            assert !workflow_advances(workflow, status, all_verified)
+            assert settlement_action(workflow, status, all_pass) == .Fail
+            assert settlement_action(workflow, status, all_verified) == .Fail
+        }
+    }
+}
+
+test "review-task advances only when completed with pass status" {
+    assert workflow_advances(.ReviewTask, .Completed, Outcome { status: .Pass })
+    assert settlement_action(.ReviewTask, .Completed, Outcome { status: .Pass }) == .Succeed
+
+    for bad in [TaskReviewStatus.Absent, .Flag, .Blocked, .Other] {
+        // Unrelated positive verdict/state fields cannot substitute for status=pass.
+        let outcome = Outcome { status: bad, verdict: .Approve, state: .Merged }
+        assert !workflow_advances(.ReviewTask, .Completed, outcome)
+        assert settlement_action(.ReviewTask, .Completed, outcome) == .Fail
+    }
+}
+
+test "verify-deploy advances only when completed with verified verdict" {
+    assert workflow_advances(.VerifyDeploy, .Completed, Outcome { verdict: .Verified })
+    assert settlement_action(.VerifyDeploy, .Completed, Outcome { verdict: .Verified }) == .Succeed
+
+    for bad in [Verdict.Absent, .Failed, .NotVerified, .Approve, .RequestChanges, .Incomplete, .Other] {
+        let outcome = Outcome { status: .Pass, verdict: bad, state: .Merged }
+        assert !workflow_advances(.VerifyDeploy, .Completed, outcome)
+        assert settlement_action(.VerifyDeploy, .Completed, outcome) == .Fail
+    }
+}
+
+test "pr-review advances only when completed with approve verdict" {
+    assert workflow_advances(.PrReview, .Completed, Outcome { verdict: .Approve })
+    assert settlement_action(.PrReview, .Completed, Outcome { verdict: .Approve }) == .Succeed
+
+    for bad in [Verdict.Absent, .Verified, .Failed, .NotVerified, .RequestChanges, .Incomplete, .Other] {
+        let outcome = Outcome { status: .Pass, verdict: bad, state: .Merged }
+        assert !workflow_advances(.PrReview, .Completed, outcome)
+        assert settlement_action(.PrReview, .Completed, outcome) == .Fail
+    }
+}
+
+test "pr-watch advances only when completed with merged state" {
+    assert workflow_advances(.PrWatch, .Completed, Outcome { state: .Merged })
+    assert settlement_action(.PrWatch, .Completed, Outcome { state: .Merged }) == .Succeed
+
+    for bad in [WatchState.Absent, .Closed, .Expired, .Other] {
+        let outcome = Outcome { status: .Pass, verdict: .Approve, state: bad }
+        assert !workflow_advances(.PrWatch, .Completed, outcome)
+        assert settlement_action(.PrWatch, .Completed, outcome) == .Fail
+    }
+}
+
+test "build-pr and other workflows advance whenever completed" {
+    for workflow in [Workflow.BuildPr, .Other] {
+        assert workflow_advances(workflow, .Completed, Outcome {})
+        assert workflow_advances(workflow, .Completed, Outcome { status: .Flag, verdict: .Failed, state: .Closed })
+        assert settlement_action(workflow, .Completed, Outcome {}) == .Succeed
+        assert !workflow_advances(workflow, .Failed, Outcome {})
+        assert settlement_action(workflow, .Failed, Outcome {}) == .Fail
+    }
+}

@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { add, calls, flows, messages, os, run } from './world.mjs';
+
+add('plan-delivery');
+const correct = (run, text) => flows('correct', run, '--category', 'missing-proof', '--step', '3', '--value', text);
+const lessons = (...args) => os('lessons', '--json', ...args).out;
+
+test('count repeated corrections across different runs and measure a candidate without activating it', () => {
+    const first = run('plan-delivery', { task: 'First plan' });
+    const second = run('plan-delivery', { task: 'Second plan' });
+    assert.equal(correct(first.id, 'Name the check.').code, 0);
+    assert.equal(correct(first.id, 'The missing assertion.').code, 0);
+    assert.equal(lessons().repeated.length, 0, 'two notes on one run count once');
+    const last = correct(second.id, 'Give the expected result.').out.correction;
+    const report = lessons('demo');
+    assert.equal(report.repeated[0].category, 'missing-proof');
+    assert.equal(report.repeated[0].runs, 2);
+    assert.deepEqual(report.repeated[0].corrections, [1, 2, last.id]);
+    assert.equal(report.workflows[0].failed, 2);
+    assert.equal(report.models[0].role, 'planner');
+    assert.equal(report.models[0].errors, 2);
+    assert.equal(lessons('--month', '2020-01').repeated.length, 0);
+    assert.equal(os('lessons', '--month', '2026-13').code, 1);
+    const before = [calls().length, messages().length];
+    const file = fileURLToPath(new URL('../workflows/plan-delivery.blood', import.meta.url));
+    assert.equal(flows('add', 'plan-delivery', '--file', file, '--corrects', '1,2,3').code, 0);
+    const candidate = lessons().proposals[0];
+    assert.equal(candidate.version, 2);
+    assert.ok(os('lessons').out.includes('/os/bin/bloodflow try plan-delivery'));
+    assert.equal(candidate.tested, 0);
+    assert.equal(candidate.examples, 2);
+    const replay = flows('try', 'plan-delivery', '--version', '2').out;
+    assert.equal(replay.trials.length, 2);
+    const unchanged = lessons().proposals[0];
+    assert.equal(unchanged.tested, 2);
+    assert.equal(unchanged.same, 2, 'repeating a failure is not an improvement');
+    assert.equal(unchanged.failed, 2);
+    assert.equal(unchanged.active, 1);
+    assert.deepEqual([calls().length, messages().length], before);
+    assert.match(os('lessons').out, /missing-proof/);
+    assert.match(os('lessons').out, /2 failed/);
+    assert.equal(flows('correct', first.id, '--category', '../bad', '--value', 'x').code, 2);
+});

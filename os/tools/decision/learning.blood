@@ -1,0 +1,427 @@
+namespace decision
+
+// Deterministic learning and correction lifecycle decisions.
+// Evidence extraction, text validation, clock reads, database aggregation
+// and report rendering stay in the host.
+
+@derive(Copy, Eq, Hash)
+pub enum SignalKind {
+    None,
+    AgentReview,
+    HumanReview,
+    AfterMerge,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum FindingLevel {
+    Blocker,
+    ShouldFix,
+    FollowUp,
+    Nit,
+    Other,
+}
+
+// Untrusted, self-authored or blank non-changes-requested posts never qualify as findings.
+// Qualifying observations always enter as pending and require explicit triage.
+pub fn post_signal(trusted: bool, mine: bool, has_id: bool, has_text_type: bool,
+                   has_body: bool, changes_requested: bool, is_bot: bool) -> SignalKind {
+    if !trusted || mine || !has_id || !has_text_type { return .None }
+    if !has_body && !changes_requested { return .None }
+    if is_bot { .AgentReview } else { .HumanReview }
+}
+
+pub fn review_finding_signal(no_error: bool, level: FindingLevel) -> SignalKind {
+    if no_error && level != .Other { .AgentReview } else { .None }
+}
+
+// Settled review-task and verify-deploy runs qualify only for real, completed runs
+// with matching workflow verdicts and valid failing check entries.
+pub fn settled_signal(workflow: LaunchWorkflow, trial: bool, status: RunStatus,
+                      output_match: bool, check_failed: bool, valid_check: bool) -> SignalKind {
+    if trial || status != .Completed || !output_match || !check_failed || !valid_check { return .None }
+    match workflow {
+        .ReviewTask => .AgentReview,
+        .VerifyDeploy => .AfterMerge,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AttachDecision {
+    None,
+    Attach,
+    StepNeedsRun,
+    UnknownRun,
+    TrialRejected,
+    MissingTarget,
+    TargetMismatch,
+    MissingStep,
+}
+
+@derive(Copy, Eq)
+pub struct AttachFacts {
+    has_run: bool = false
+    run_found: bool = false
+    is_trial: bool = false
+    has_target: bool = false
+    same_target: bool = false
+    has_step: bool = false
+    step_found: bool = false
+}
+
+// Replay trials can never attach as real-world evidence.
+pub fn attach_run_evidence(f: AttachFacts) -> AttachDecision {
+    if !f.has_run {
+        return if f.has_step { .StepNeedsRun } else { .None }
+    }
+    if !f.run_found { return .UnknownRun }
+    if f.is_trial { return .TrialRejected }
+    if !f.has_target { return .MissingTarget }
+    if !f.same_target { return .TargetMismatch }
+    if f.has_step && !f.step_found { return .MissingStep }
+    .Attach
+}
+
+@derive(Copy, Eq, Hash)
+pub enum EventRecordDecision {
+    Create,
+    Reuse,
+    Conflict,
+}
+
+pub fn record_event_action(existing_found: bool, same_target: bool, same_category: bool,
+                           same_source: bool, same_run: bool, same_step: bool) -> EventRecordDecision {
+    if !existing_found { return .Create }
+    if same_target && same_category && same_source && same_run && same_step { .Reuse } else { .Conflict }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum FindingState {
+    Pending,
+    Recorded,
+    Dismissed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TriageAction {
+    Classify,
+    Dismiss,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TriageDecision {
+    ConfirmPending,
+    TagExisting,
+    Dismiss,
+    ExtraFieldsRejected,
+    AlreadyChecked,
+}
+
+// Pending observations require explicit confirmation or dismissal.
+// Untagged recorded workflow corrections can receive a category without rewriting their run/text.
+pub fn triage_finding(state: FindingState, has_category: bool, action: TriageAction,
+                      has_extra_fields: bool) -> TriageDecision {
+    if state == .Recorded && !has_category && action == .Classify {
+        return if has_extra_fields { .ExtraFieldsRejected } else { .TagExisting }
+    }
+    if state != .Pending { return .AlreadyChecked }
+    match action {
+        .Dismiss => .Dismiss,
+        .Classify => .ConfirmPending,
+    }
+}
+
+pub fn review_cursor_due(is_local: bool, has_row: bool, has_more: bool, elapsed_day: bool) -> bool {
+    !is_local && (!has_row || has_more || elapsed_day)
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CursorDecision {
+    Advance,
+    LocalRejected,
+    CursorChanged,
+    InvalidPosition,
+}
+
+pub fn advance_review_cursor(is_local: bool, matches_from: bool, valid_through: bool,
+                             ge_from: bool, more: bool, eq_from: bool) -> CursorDecision {
+    if is_local { return .LocalRejected }
+    if !matches_from { return .CursorChanged }
+    if !valid_through || !ge_from || (more && eq_from) { return .InvalidPosition }
+    .Advance
+}
+
+// Prevention layers in order from strongest to last resort.
+@derive(Copy, Eq, Hash)
+pub enum PreventionLayer {
+    Codebase,
+    StaticAnalysis,
+    Verification,
+    Bloodflow,
+    Prose,
+}
+
+fn layer_rank(layer: PreventionLayer) -> u32 {
+    match layer {
+        .Codebase => 0,
+        .StaticAnalysis => 1,
+        .Verification => 2,
+        .Bloodflow => 3,
+        .Prose => 4,
+    }
+}
+
+fn layer_from_rank(rank: u32) -> PreventionLayer {
+    match rank {
+        0 => .Codebase,
+        1 => .StaticAnalysis,
+        2 => .Verification,
+        3 => .Bloodflow,
+        _ => .Prose,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LayerCheck {
+    Valid,
+    UnexpectedSkip,
+    MissingSkip(PreventionLayer),
+}
+
+// Every layer stronger than the chosen layer must be explicitly explained as skipped;
+// weaker, equal, unknown or duplicate skip entries are rejected.
+pub fn check_prevention_layer(layer: PreventionLayer, skip_mask: u32,
+                              duplicate_skip: bool, unknown_skip: bool) -> LayerCheck {
+    if unknown_skip || duplicate_skip { return .UnexpectedSkip }
+    let rank = layer_rank(layer)
+    let required: u32 = if rank == 0 { 0 } else { (1u32 << rank) - 1 }
+    if (skip_mask & ~required) != 0 { return .UnexpectedSkip }
+    for i in 0u32..rank {
+        let bit = 1u32 << i
+        if (skip_mask & bit) == 0 {
+            return .MissingSkip(layer_from_rank(i))
+        }
+    }
+    .Valid
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ProposalState {
+    Proposed,
+    Approved,
+    Shipped,
+    Reopened,
+    Deferred,
+    Rejected,
+    Superseded,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ProposalAction {
+    Approve,
+    Defer,
+    Reject,
+    Finish,
+    BloodflowShip,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ProposalEligibility {
+    Eligible,
+    MissingTarget,
+    NeedWorkflowVersion,
+    AlreadyApproved,
+    NeedLinkedCorrection,
+    WorkflowOnlyBloodflow,
+    NoConfirmedEvidence,
+    OpenProposalExists,
+}
+
+@derive(Copy, Eq)
+pub struct ProposalEligibilityFacts {
+    layer: PreventionLayer = .Codebase
+    has_target: bool = false
+    has_workflow: bool = false
+    has_version: bool = false
+    version_approved: bool = false
+    has_linked_correction: bool = false
+    has_confirmed_evidence: bool = false
+    has_open_proposal: bool = false
+}
+
+pub fn proposal_eligibility(f: ProposalEligibilityFacts) -> ProposalEligibility {
+    if !f.has_target { return .MissingTarget }
+    if f.layer == .Bloodflow {
+        if !f.has_workflow || !f.has_version { return .NeedWorkflowVersion }
+        if f.version_approved { return .AlreadyApproved }
+        if !f.has_linked_correction { return .NeedLinkedCorrection }
+    } else if f.has_workflow || f.has_version {
+        return .WorkflowOnlyBloodflow
+    }
+    if !f.has_confirmed_evidence { return .NoConfirmedEvidence }
+    if f.has_open_proposal { return .OpenProposalExists }
+    .Eligible
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ProposalTransition {
+    Set(ProposalState),
+    BloodflowOnlyShip,
+    NeedsApproval,
+    MissingRef,
+    MissingProof,
+    UseBloodflowApprove,
+    AlreadyDecided,
+    MissingReason,
+}
+
+// A non-workflow proposal requires human approval, a reference and proof to ship.
+// A Bloodflow proposal ships only through workflow version approval (after replay checks).
+pub fn decide_proposal_action(state: ProposalState, action: ProposalAction, is_workflow: bool,
+                              has_reason: bool, has_ref: bool, has_proof: bool) -> ProposalTransition {
+    match action {
+        .Finish => {
+            if is_workflow { return .BloodflowOnlyShip }
+            if state != .Approved { return .NeedsApproval }
+            if !has_ref { return .MissingRef }
+            if !has_proof { return .MissingProof }
+            .Set(.Shipped)
+        },
+        .Approve => {
+            if is_workflow { return .UseBloodflowApprove }
+            if state != .Proposed { return .AlreadyDecided }
+            .Set(.Approved)
+        },
+        .Defer | .Reject => {
+            if !(state is .Proposed | .Approved | .Reopened) { return .AlreadyDecided }
+            if !has_reason { return .MissingReason }
+            .Set(if action == .Defer { .Deferred } else { .Rejected })
+        },
+        .BloodflowShip => {
+            if is_workflow && state == .Proposed { .Set(.Shipped) } else { .AlreadyDecided }
+        },
+    }
+}
+
+pub fn should_supersede_shipped(same_scope: bool, same_category: bool, same_workflow: bool,
+                                different_id: bool, state: ProposalState) -> bool {
+    same_scope && same_category && same_workflow && different_id && (state is .Shipped | .Reopened)
+}
+
+pub fn should_supersede_candidate(same_workflow: bool, state: ProposalState,
+                                  shares_correction: bool, different_version: bool) -> bool {
+    same_workflow && state == .Proposed && shares_correction && different_version
+}
+
+@derive(Copy, Eq)
+pub struct ReopenFacts {
+    state: ProposalState = .Shipped
+    has_shipped: bool = false
+    same_category: bool = false
+    target_in_scope: bool = false
+    incident_after_shipped: bool = false
+    incident_after_decision: bool = false
+    is_workflow_fix: bool = false
+    same_workflow: bool = false
+    has_run_version: bool = false
+    run_version: u32 = 0
+    fix_version: u32 = 0
+    has_next_version: bool = false
+    next_version: u32 = 0
+}
+
+// Attribute a workflow run to the latest shipped fix whose version is <= run_version
+// and < next shipped fix version. This preserves accurate reopening after a rollback.
+pub fn version_attributed_to_fix(run_version: u32, fix_version: u32,
+                                 has_next_version: bool, next_version: u32) -> bool {
+    run_version >= fix_version && (!has_next_version || run_version < next_version)
+}
+
+// An incident predating shipment or decision never reopens a fix.
+// A genuine recurrence reopens the applicable fix, including a rolled-back workflow fix.
+pub fn should_reopen_fix(f: ReopenFacts) -> bool {
+    if !f.has_shipped || !f.same_category || !f.target_in_scope { return false }
+    if !f.incident_after_shipped || !f.incident_after_decision { return false }
+    if f.state == .Reopened { return false }
+    if f.is_workflow_fix {
+        if !(f.state is .Shipped | .Superseded) { return false }
+        if !f.same_workflow || !f.has_run_version { return false }
+        return version_attributed_to_fix(f.run_version, f.fix_version, f.has_next_version, f.next_version)
+    }
+    f.state == .Shipped
+}
+
+// A workflow approval closes only its linked examples; passing controls alone fix nothing.
+pub fn finding_closed_by_fix(same_category: bool, target_in_scope: bool, is_workflow_fix: bool,
+                             linked_example: bool, shipped_ge_incident: bool) -> bool {
+    same_category && target_in_scope && (!is_workflow_fix || linked_example) && shipped_ge_incident
+}
+
+// Shared thresholds for CLI, status, lessons and dashboard.
+pub fn is_recurring(distinct_incidents: u32) -> bool { distinct_incidents >= 2 }
+
+pub fn workflow_flagged(open_findings: u32) -> bool { open_findings >= 3 }
+
+pub fn class_needs_attention(escaped: bool, recent_incidents: u32) -> bool {
+    escaped || is_recurring(recent_incidents)
+}
+
+pub fn finding_needs_triage(state: FindingState, has_category: bool) -> bool {
+    state == .Pending || (state == .Recorded && !has_category)
+}
+
+pub fn proposal_needs_attention(state: ProposalState) -> bool {
+    state is .Proposed | .Approved | .Reopened
+}
+
+pub fn lesson_priority(has_reopened: bool, escaped: bool, attention: bool, open_count: u32) -> u32 {
+    if has_reopened { return 0 }
+    if escaped { return 1 }
+    if attention { return 2 }
+    if open_count > 0 { return 3 }
+    4
+}
+
+// Scorecard recurrence and classification rules. Replay trials never contaminate metrics.
+pub fn is_learning_evidence(is_trial: bool, state: FindingState, has_category: bool) -> bool {
+    !is_trial && state == .Recorded && has_category
+}
+
+pub fn scorecard_repeat_after_fix(is_trial: bool, incident_after_shipped: bool, target_in_scope: bool,
+                                  is_workflow_fix: bool, has_causal_run: bool, same_workflow: bool,
+                                  run_version: u32, fix_version: u32) -> bool {
+    if is_trial || !incident_after_shipped || !target_in_scope { return false }
+    if !is_workflow_fix { return true }
+    has_causal_run && same_workflow && run_version >= fix_version
+}
+
+pub fn scorecard_workflow_fix_live(is_trial: bool, same_workflow: bool, run_started_after_shipped: bool,
+                                   run_version: u32, fix_version: u32) -> bool {
+    !is_trial && same_workflow && run_started_after_shipped && run_version >= fix_version
+}
+
+@derive(Copy, Eq, Hash)
+pub enum IncidentBucket {
+    AfterMerge,
+    BeforeMerge,
+    Other,
+}
+
+pub fn scorecard_incident_bucket(has_after_merge: bool, has_review: bool) -> IncidentBucket {
+    if has_after_merge { .AfterMerge } else if has_review { .BeforeMerge } else { .Other }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RetestDecision {
+    Record,
+    UnconfirmedFinding,
+    UseEvalJudge,
+    InvalidVerdict,
+}
+
+pub fn can_record_retest(finding_confirmed: bool, has_correction: bool, valid_verdict: bool) -> RetestDecision {
+    if !finding_confirmed { return .UnconfirmedFinding }
+    if has_correction { return .UseEvalJudge }
+    if !valid_verdict { return .InvalidVerdict }
+    .Record
+}

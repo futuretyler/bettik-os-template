@@ -1,0 +1,75 @@
+namespace decision
+
+test "effective pause preserves project pauses and isolates global exceptions" {
+    assert effective_pause(true, true, true) == .Project
+    assert effective_pause(true, false, false) == .Project
+    assert effective_pause(false, true, false) == .Global
+    assert effective_pause(false, true, true) == .None
+    assert effective_pause(false, false, false) == .None
+}
+
+test "claims, handoffs, takeovers, scopes, pauses and limits enforce governance" {
+    // Limits
+    assert decide_governance(.Limit, GovernanceFacts { valid_limit: true, limit_value: 1 }) == .SetLimit
+    assert decide_governance(.Limit, GovernanceFacts { valid_limit: true, limit_value: 100 }) == .SetLimit
+    assert decide_governance(.Limit, GovernanceFacts { valid_limit: true, limit_value: 0 }) == .DenyInvalidLimit
+    assert decide_governance(.Limit, GovernanceFacts { valid_limit: true, limit_value: 101 }) == .DenyInvalidLimit
+    assert decide_governance(.Limit, GovernanceFacts { valid_limit: false, limit_value: 2 }) == .DenyInvalidLimit
+
+    // Global pause / resume
+    assert decide_governance(.PauseAll, GovernanceFacts { has_except: true }) == .SetGlobalPause
+    assert decide_governance(.ResumeAll, GovernanceFacts { has_except: false }) == .ClearGlobalPause
+    assert decide_governance(.ResumeAll, GovernanceFacts { has_except: true }) == .DenyExceptOnlyPauseAll
+    assert decide_governance(.Pause, GovernanceFacts { has_except: true }) == .DenyExceptOnlyPauseAll
+
+    // Initial claim, repeated same actor, foreign blocked, explicit takeover
+    assert decide_governance(.Claim, GovernanceFacts {}) == .SetOwner
+    assert decide_governance(.Claim, GovernanceFacts { has_owner: true, is_owner: true }) == .Noop
+    assert decide_governance(.Claim, GovernanceFacts { has_owner: true, is_owner: false }) == .DenyOwned
+    assert decide_governance(.Claim, GovernanceFacts {
+        has_owner: true, is_owner: false, has_from: true, from_matches_owner: false, has_note: true,
+    }) == .DenyTakeoverEvidence
+    assert decide_governance(.Claim, GovernanceFacts {
+        has_owner: true, is_owner: false, has_from: true, from_matches_owner: true, has_note: false,
+    }) == .DenyTakeoverEvidence
+    assert decide_governance(.Claim, GovernanceFacts {
+        has_owner: true, is_owner: false, has_from: true, from_matches_owner: true, has_note: true,
+    }) == .TransferOwner
+    assert decide_governance(.Claim, GovernanceFacts {
+        has_owner: true, is_owner: true, has_from: true, from_matches_owner: true, has_note: true,
+    }) == .Noop
+
+    // Handoff
+    assert decide_governance(.Handoff, GovernanceFacts { has_destination: true, has_note: true }) == .DenyHandoffArgs
+    assert decide_governance(.Handoff, GovernanceFacts {
+        has_owner: true, is_owner: false, has_destination: true, has_note: true,
+    }) == .DenyOwned
+    assert decide_governance(.Handoff, GovernanceFacts {
+        has_owner: true, is_owner: true, has_destination: true, has_note: false,
+    }) == .DenyHandoffArgs
+    assert decide_governance(.Handoff, GovernanceFacts {
+        has_owner: true, is_owner: true, has_destination: true, has_note: true,
+    }) == .TransferOwner
+
+    // Owner retains ability to resolve pauses and scope restrictions
+    assert decide_governance(.Resume, GovernanceFacts {
+        scope: .Manual, paused: true, has_owner: true, is_owner: true,
+    }) == .ClearProjectPause
+    assert decide_governance(.ScopeChange, GovernanceFacts {
+        scope: .Manual, paused: true, has_owner: true, is_owner: true, valid_scope: true,
+    }) == .SetScope
+    assert decide_governance(.Resume, GovernanceFacts {
+        scope: .Manual, paused: true, has_owner: true, is_owner: false,
+    }) == .DenyOwned
+    assert decide_governance(.ScopeChange, GovernanceFacts {
+        scope: .All, has_owner: true, is_owner: true, valid_scope: false,
+    }) == .DenyInvalidScope
+
+    // Setup governance
+    assert decide_setup_governance(false, true, false, false, false, false) == .DenyNotHome
+    assert decide_setup_governance(true, false, false, false, false, false) == .DenyNotThread
+    assert decide_setup_governance(true, true, true, false, false, false) == .DenyReservedName
+    assert decide_setup_governance(true, true, false, true, false, false) == .DenyOwnsOther
+    assert decide_setup_governance(true, true, false, false, true, true) == .DenyOwned
+    assert decide_setup_governance(true, true, false, false, true, false) == .Allow
+}

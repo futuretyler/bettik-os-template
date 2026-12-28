@@ -1,0 +1,33 @@
+// The queue and workflow host supply facts. The decision engine has no host services.
+Package {
+    name: "decision"
+    caps: []
+    ffi: Ffi { symbols: [
+        "transition", "authorize", "readiness", "dispatchable", "slots", "agent", "recovery",
+        "run_start", "run_change", "run_ended", "program_reply", "step_action", "job_action",
+        "message_action", "thread_action", "message_result", "message_status", "retry_message", "retry_receipt",
+        "include_case", "control_limit", "expectation", "trial_score", "replay_result", "judgment", "evidence_ready", "approval",
+        "workflow_advances", "settlement_action", "initial_review_state", "apply_review", "review_validity",
+        "review_valid", "head_update", "task_needs_review", "finish_build",
+        "launch_access_mode", "resource_key", "decide_request_key", "decide_task_launch",
+        "parent_authorized", "launch_authorize", "allow_build_intake",
+        "post_signal", "review_finding_signal", "settled_signal", "attach_run_evidence",
+        "record_event_action", "triage_finding", "review_cursor_due", "advance_review_cursor",
+        "check_prevention_layer", "proposal_eligibility", "decide_proposal_action",
+        "should_supersede_shipped", "should_supersede_candidate", "should_reopen_fix",
+        "version_attributed_to_fix", "finding_closed_by_fix", "is_recurring", "workflow_flagged",
+        "class_needs_attention", "finding_needs_triage", "proposal_needs_attention",
+        "lesson_priority", "is_learning_evidence", "scorecard_repeat_after_fix",
+        "scorecard_workflow_fix_live", "scorecard_incident_bucket", "can_record_retest",
+        "check_run_state", "status_context_state", "aggregate_ci", "pull_mergeable_retry",
+        "post_trust", "post_is_mine", "include_review_post", "poll_step_outcome", "poll_step_quiet",
+        "wait_fault_action", "decide_push", "verify_push", "decide_open_pull", "decide_ready_pull", "decide_merge_pull",
+        "decide_comment", "decide_reply", "account_boundary",
+        "effective_pause", "decide_governance", "decide_setup_governance",
+        "snapshot_github_identity", "snapshot_checkout_ready", "snapshot_run_authorized",
+        "snapshot_fast_path", "snapshot_base_check", "snapshot_publish_action",
+        "machine_limits_valid", "machine_preflight_state", "machine_preflight_workers",
+        "cache_path_eligible", "cache_entry_protection", "decide_cache_clean"
+    ] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

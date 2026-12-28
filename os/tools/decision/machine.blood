@@ -1,0 +1,141 @@
+namespace decision
+
+// Deterministic machine preflight and cache-cleanup confirmation gate decisions.
+// Disk/memory sampling, lsof checks, directory traversal and unlinking stay in Python;
+// Blood owns threshold precedence, worker caps and two-step destructive removal gates.
+
+@derive(Copy, Eq, Hash)
+pub enum LimitsDecision {
+    Allow,
+    DenySymlink,
+    DenyInvalidValues,
+    DenyInvalidRange,
+}
+
+pub fn machine_limits_valid(has_all_keys: bool, no_extra_keys: bool, all_positive_ints: bool,
+                            stop_free_gib: u32, warn_free_gib: u32, max_workers: u32,
+                            any_symlink: bool) -> LimitsDecision {
+    if any_symlink { return .DenySymlink }
+    if !no_extra_keys || !all_positive_ints { return .DenyInvalidValues }
+    if !has_all_keys || stop_free_gib >= warn_free_gib || max_workers == 0 { return .DenyInvalidRange }
+    .Allow
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MemoryPressure {
+    Normal,
+    Warning,
+    Critical,
+    Unknown,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PreflightState {
+    Ready,
+    Caution,
+    Stop,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct PreflightResult {
+    state: PreflightState
+    workers: u32
+}
+
+// Most restrictive condition wins: stop yields 0 workers, caution caps to 1,
+// ready permits up to max_workers.
+pub fn machine_preflight(below_stop_disk: bool, below_warn_disk: bool,
+                         pressure: MemoryPressure, max_workers: u32) -> PreflightResult {
+    let is_stop = below_stop_disk || pressure == .Critical
+    if is_stop {
+        return PreflightResult { state: .Stop, workers: 0 }
+    }
+    let is_caution = below_warn_disk || pressure != .Normal
+    if is_caution {
+        return PreflightResult { state: .Caution, workers: if max_workers > 0 { 1 } else { 0 } }
+    }
+    PreflightResult { state: .Ready, workers: max_workers }
+}
+
+pub fn cache_path_eligible(is_relative: bool, canonical_str: bool, is_disposable_kind: bool,
+                           has_traversal_or_git: bool, inside_tracked_kind: bool) -> bool {
+    is_relative && canonical_str && is_disposable_kind && !has_traversal_or_git && !inside_tracked_kind
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CacheProtection {
+    Clean,
+    OtherOwnerOrVolume,
+    NestedRepo,
+    Manifest,
+    ProtectedData,
+    LinkOrSpecial,
+    GitTracked,
+    NotGitIgnored,
+}
+
+@derive(Copy, Eq)
+pub struct CacheEntryFacts {
+    same_device: bool = true
+    same_owner: bool = true
+    is_cache_kind: bool = true
+    is_manifest: bool = false
+    is_protected_data: bool = false
+    is_dir: bool = false
+    is_plain_single_link_file: bool = true
+    is_nested_repo: bool = false
+    is_git_tracked: bool = false
+    is_git_ignored: bool = true
+}
+
+pub fn cache_entry_protection(f: CacheEntryFacts) -> CacheProtection {
+    if !f.same_device || !f.same_owner { return .OtherOwnerOrVolume }
+    if f.is_nested_repo { return .NestedRepo }
+    if f.is_cache_kind && f.is_manifest { return .Manifest }
+    if f.is_protected_data { return .ProtectedData }
+    if !f.is_dir && !f.is_plain_single_link_file { return .LinkOrSpecial }
+    if f.is_git_tracked { return .GitTracked }
+    if !f.is_git_ignored { return .NotGitIgnored }
+    .Clean
+}
+
+@derive(Copy, Eq)
+pub struct CacheCleanFacts {
+    path_eligible: bool = false
+    has_confirm: bool = false
+    confirm_matches: bool = false
+    idle_check_ok: bool = false
+    in_use: bool = false
+    git_protected_before: bool = false
+    git_protected_after: bool = false
+    tree_protected: bool = false
+    tree_changed_during_remove: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CacheCleanDecision {
+    Preview,
+    Remove,
+    DenyPath,
+    DenyProtected,
+    DenyConfirmMismatch,
+    DenyIdleCheckFailed,
+    DenyInUse,
+    DenyProtectedAfterRecheck,
+    DenyChangedDuringRemove,
+}
+
+// A preview never deletes. Removal requires an exact preview digest match,
+// verified idleness, no protected or tracked files before or after lsof,
+// and unchanged entry metadata during removal.
+pub fn decide_cache_clean(f: CacheCleanFacts) -> CacheCleanDecision {
+    if !f.path_eligible { return .DenyPath }
+    if f.git_protected_before || f.tree_protected { return .DenyProtected }
+    if f.has_confirm && !f.confirm_matches { return .DenyConfirmMismatch }
+    if !f.idle_check_ok { return .DenyIdleCheckFailed }
+    if f.in_use { return .DenyInUse }
+    if !f.has_confirm { return .Preview }
+    if f.git_protected_after { return .DenyProtectedAfterRecheck }
+    if f.tree_changed_during_remove { return .DenyChangedDuringRemove }
+    .Remove
+}

@@ -1,0 +1,13 @@
+# Sources for implement
+
+[Matt Pocock's implement skill](https://github.com/mattpocock/skills/blob/58af1d77d729302e277e034758973e42561a63f8/skills/engineering/implement/SKILL.md) starts with a specification and uses focused tests and type checks during development. These checks catch errors while the change is small.
+
+The pstack guides on [sequencing changes](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-sequence-verifiable-units/SKILL.md) and [verifying results](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-prove-it-works/SKILL.md) call for checking each outcome directly. This keeps a multi-step change easy to diagnose without imposing a Git history or branch policy.
+
+[Check the premise](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-attack-the-premise/SKILL.md) and [fix root causes](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-fix-root-causes/SKILL.md) inform the check after repeated failures. [Outcome-oriented execution](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-outcome-oriented-execution/SKILL.md) keeps proof at the caller. [Independent progress](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-never-block-on-the-human/SKILL.md) applies only within the authorized scope.
+
+[Caller migration](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-migrate-callers-then-delete-legacy-apis/SKILL.md) motivates looking for existing consumers, including stored data. Removal still depends on the project's compatibility requirements. [Simplification](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-subtract-before-you-add/SKILL.md) and [the smallest useful change](https://github.com/cursor/plugins/blob/d0ef80d86795816da932a153458c5dbe192d294e/pstack/skills/principle-laziness-protocol/SKILL.md) favor existing mechanisms when they meet the requirement.
+
+[Shadcn's improvement review](https://github.com/shadcn/improve/blob/fff5624f60e467c069b61dc3ce152d399168abcc/skills/improve/SKILL.md) makes the impact and acceptance check explicit. The project's review process decides who reviews and where to record findings.
+
+The [personal home rules](../../../../AGENTS.md#limits-on-action) and [workflow guide](../../home/references/workflows.md) define approval, verification and publication.

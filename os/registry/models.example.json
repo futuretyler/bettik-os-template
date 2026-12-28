@@ -1,0 +1,11 @@
+{
+  "builder": { "primary": { "instanceId": "claudeAgent", "model": "claude-opus-4-6", "label": "Claude Opus 4.6 High", "options": [{ "id": "effort", "value": "high" }] } },
+  "builder_fallback": { "primary": { "instanceId": "codex", "model": "gpt-5.3-codex", "label": "GPT-5.3 Codex High", "options": [{ "id": "reasoningEffort", "value": "high" }] } },
+  "reviewer": { "primary": { "instanceId": "codex", "model": "gpt-5.3-codex", "label": "GPT-5.3 Codex High", "options": [{ "id": "reasoningEffort", "value": "high" }] } },
+  "reviewer_fallback": { "primary": { "instanceId": "claudeAgent", "model": "claude-opus-4-6", "label": "Claude Opus 4.6 High", "options": [{ "id": "effort", "value": "high" }] } },
+  "planner": { "primary": { "instanceId": "codex", "model": "gpt-5.3-codex", "label": "GPT-5.3 Codex High", "options": [{ "id": "reasoningEffort", "value": "high" }] } },
+  "splitter": { "primary": { "instanceId": "claudeAgent", "model": "claude-opus-4-6", "label": "Claude Opus 4.6 High", "options": [{ "id": "effort", "value": "high" }] } },
+  "task_reviewer": { "primary": { "instanceId": "codex", "model": "gpt-5.3-codex", "label": "GPT-5.3 Codex Medium", "options": [{ "id": "reasoningEffort", "value": "medium" }] } },
+  "verifier": { "primary": { "instanceId": "claudeAgent", "model": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 High", "options": [{ "id": "effort", "value": "high" }] } },
+  "watcher": { "primary": { "instanceId": "claudeAgent", "model": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 Medium", "options": [{ "id": "effort", "value": "medium" }] } }
+}

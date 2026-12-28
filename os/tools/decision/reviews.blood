@@ -1,0 +1,110 @@
+namespace decision
+
+@derive(Copy, Eq, Hash)
+enum ReviewState {
+    MissingCommit,
+    ValidBuild,
+    ValidReview,
+    MissingReview,
+    RejectedReview,
+    StaleApproval,
+    DifferentCommit,
+}
+
+fn ReviewState.valid(s: ReviewState) -> bool {
+    s is .ValidBuild | .ValidReview
+}
+
+@derive(Copy, Eq)
+struct BuildEvidence {
+    status: Option<RunStatus> = .None
+    corrective: bool = false
+    same_commit: bool = false
+}
+
+@derive(Copy, Eq)
+struct ReviewEvidence {
+    status: Option<RunStatus> = .None
+    verdict: Verdict = .Absent
+    same_commit: bool = false
+    stale: bool = false
+}
+
+// An original build reviews its own final commit before completing.
+// A corrective build pushes without running a review.
+fn initial_review_state(has_commit: bool, build: BuildEvidence) -> ReviewState {
+    if !has_commit { return .MissingCommit }
+    if build.status is .Some(status)
+        && workflow_advances(.BuildPr, status, Outcome {})
+        && !build.corrective
+        && build.same_commit {
+        return .ValidBuild
+    }
+    .MissingReview
+}
+
+// Apply one pr-review run to the current validity of a commit.
+// Non-completed runs carry no verdict. Reviews for another commit cannot
+// authorize this commit. Stale reviews cannot override newer evidence.
+fn apply_review(current: ReviewState, review: ReviewEvidence) -> ReviewState {
+    if current == .MissingCommit { return .MissingCommit }
+    let .Some(status) = review.status else { return current }
+    if status != .Completed { return current }
+    let approved = workflow_advances(.PrReview, status, Outcome { verdict: review.verdict })
+    if !review.same_commit {
+        return if approved && current == .MissingReview { .DifferentCommit } else { current }
+    }
+    if review.stale {
+        return if current is .ValidReview | .RejectedReview { current }
+               else if approved { .StaleApproval }
+               else { .RejectedReview }
+    }
+    if approved { .ValidReview } else { .RejectedReview }
+}
+
+// Evaluate commit review validity from build evidence and a single review record.
+fn review_validity(has_commit: bool, build: BuildEvidence, review: ReviewEvidence) -> ReviewState {
+    apply_review(initial_review_state(has_commit, build), review)
+}
+
+@derive(Copy, Eq, Hash)
+enum HeadUpdate { Ignore, KeepStale, Update }
+
+// Decide whether a settled run may update the tracked head of build tasks in review.
+// A stale review or build cannot move a task backward over newer commit evidence.
+fn head_update(workflow: Workflow, run_status: RunStatus, outcome: Outcome,
+               has_pr: bool, has_head: bool, stale: bool) -> HeadUpdate {
+    if !(workflow is .BuildPr | .PrReview) || !has_pr || !has_head { return .Ignore }
+    if !workflow_advances(workflow, run_status, outcome) { return .Ignore }
+    if stale { .KeepStale } else { .Update }
+}
+
+// Whether a tracked task still requires a review for the live pull request head.
+fn task_needs_review(state: State, kind: Kind, same_head: bool, review_state: ReviewState) -> bool {
+    if state != .Review || kind != .Build { return false }
+    !(same_head && review_state.valid())
+}
+
+@derive(Copy, Eq, Hash)
+enum PullState { Absent, Open, Closed, Merged, Other }
+
+@derive(Copy, Eq)
+struct MergeEvidence {
+    has_pr: bool = false
+    same_pr: bool = false
+    pull_state: PullState = .Absent
+    has_merge_commit: bool = false
+    has_task_head: bool = false
+    has_pull_head: bool = false
+    same_head: bool = false
+}
+
+// Decide whether a build task can finish with the observed pull request and review evidence.
+fn finish_build(state: State, merge: MergeEvidence, review_state: ReviewState) -> Result {
+    let merged = merge.has_pr && merge.same_pr && merge.pull_state == .Merged
+    let same_head = merge.has_task_head && merge.has_pull_head && merge.same_head
+    let reviewed = merge.has_pull_head && review_state.valid()
+    decide(state, .Finish, Facts {
+        kind: .Build, merged, has_merge: merge.has_merge_commit, same_head, reviewed,
+    })
+}

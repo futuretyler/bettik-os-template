@@ -1,0 +1,154 @@
+namespace decision
+
+// Deterministic snapshot publication safety decisions.
+// Git/Gitleaks execution, API transport, file walks and atomic state file writes
+// remain in snapshot.py; Blood owns identity, authorization, divergence and publish gates.
+
+@derive(Copy, Eq)
+pub struct SnapshotIdentityFacts {
+    has_token: bool = false
+    login_matches: bool = false
+    user_id_matches: bool = false
+    repo_id_matches: bool = false
+    full_name_matches: bool = false
+    owner_id_matches: bool = false
+    is_private: bool = false
+    visibility_private: bool = false
+    not_archived: bool = false
+    default_branch_main: bool = false
+    can_push: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SnapshotIdentityDecision {
+    Allow,
+    MissingToken,
+    WrongAccount,
+    WrongRepository,
+}
+
+pub fn snapshot_github_identity(f: SnapshotIdentityFacts) -> SnapshotIdentityDecision {
+    if !f.has_token { return .MissingToken }
+    if !f.login_matches || !f.user_id_matches { return .WrongAccount }
+    if !f.repo_id_matches || !f.full_name_matches || !f.owner_id_matches
+        || !f.is_private || !f.visibility_private || !f.not_archived
+        || !f.default_branch_main || !f.can_push {
+        return .WrongRepository
+    }
+    .Allow
+}
+
+@derive(Copy, Eq)
+pub struct SnapshotTreeFacts {
+    is_home_root: bool = false
+    on_main: bool = false
+    no_conflicts: bool = false
+    has_sensitive_file: bool = false
+    has_external_link: bool = false
+    has_special_file: bool = false
+    has_files: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SnapshotTreeDecision {
+    Allow,
+    DenyCheckout,
+    DenySensitiveFile,
+    DenyExternalLink,
+    DenySpecialFile,
+    DenyEmpty,
+}
+
+pub fn snapshot_checkout_ready(f: SnapshotTreeFacts) -> SnapshotTreeDecision {
+    if !f.is_home_root || !f.on_main || !f.no_conflicts { return .DenyCheckout }
+    if f.has_sensitive_file { return .DenySensitiveFile }
+    if f.has_external_link { return .DenyExternalLink }
+    if f.has_special_file { return .DenySpecialFile }
+    if !f.has_files { return .DenyEmpty }
+    .Allow
+}
+
+@derive(Copy, Eq)
+pub struct SnapshotRunFacts {
+    has_run_env: bool = false
+    is_first_step: bool = false
+    run_found: bool = false
+    is_snapshot_workflow: bool = false
+    is_running: bool = false
+    is_live_run: bool = false
+    step_open: bool = false
+    description_matches: bool = false
+    target_is_home: bool = false
+    is_active_approved_version: bool = false
+    request_matches: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SnapshotRunDecision {
+    Allow,
+    DenyMissingEnv,
+    DenyUnapprovedRun,
+}
+
+// Only a live, active-approved snapshot-home workflow run matching the current
+// publisher digest may push a snapshot.
+pub fn snapshot_run_authorized(f: SnapshotRunFacts) -> SnapshotRunDecision {
+    if !f.has_run_env || !f.is_first_step { return .DenyMissingEnv }
+    if f.run_found && f.is_snapshot_workflow && f.is_running && f.is_live_run
+        && f.step_open && f.description_matches && f.target_is_home
+        && f.is_active_approved_version && f.request_matches {
+        .Allow
+    } else {
+        .DenyUnapprovedRun
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SnapshotFastPath {
+    SkipFetchUnchanged,
+    FetchAndDiff,
+}
+
+pub fn snapshot_fast_path(publish: bool, has_saved_state: bool,
+                          tree_matches_saved: bool, tip_matches_saved_head: bool) -> SnapshotFastPath {
+    if publish && has_saved_state && tree_matches_saved && tip_matches_saved_head {
+        .SkipFetchUnchanged
+    } else {
+        .FetchAndDiff
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SnapshotBaseDecision {
+    Allow,
+    DenyDiverged,
+}
+
+// Once a snapshot head is recorded, only that confirmed head or an in-flight
+// pending commit recorded before a lost push reply may serve as parent.
+// Initial bootstrap requires the remote tree to exist on local main.
+pub fn snapshot_base_check(has_saved_state: bool, head_matches_saved: bool,
+                           head_matches_pending: bool, remote_tree_on_local_main: bool) -> SnapshotBaseDecision {
+    if has_saved_state {
+        if head_matches_saved || head_matches_pending { .Allow } else { .DenyDiverged }
+    } else {
+        if remote_tree_on_local_main { .Allow } else { .DenyDiverged }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SnapshotAction {
+    PreviewUnchanged,
+    RecordUnchanged,
+    DenyDiverged,
+    PreviewReady,
+    Publish,
+}
+
+pub fn snapshot_publish_action(publish: bool, has_changes: bool, base_ok: bool) -> SnapshotAction {
+    if !has_changes {
+        return if publish { .RecordUnchanged } else { .PreviewUnchanged }
+    }
+    if !base_ok { return .DenyDiverged }
+    if publish { .Publish } else { .PreviewReady }
+}

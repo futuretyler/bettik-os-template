@@ -1,0 +1,305 @@
+namespace decision
+
+// Deterministic GitHub and Git operation safety decisions.
+// Authentication, account selection, Git commands, API I/O, timers and remote
+// observations stay in the host. Git's atomic --force-with-lease, merge-base
+// ancestry checks and post-push remote verification remain intact.
+
+@derive(Copy, Eq, Hash)
+pub enum CiStatus {
+    Missing,
+    Pending,
+    Failed,
+    Passed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CheckState {
+    Pending,
+    Failed,
+    Passed,
+    Skipped,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CheckRunStatus {
+    Completed,
+    Other,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CheckConclusion {
+    Success,
+    Neutral,
+    Skipped,
+    Other,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ContextState {
+    Success,
+    Pending,
+    Expected,
+    Other,
+}
+
+pub fn check_run_state(status: CheckRunStatus, conclusion: CheckConclusion) -> CheckState {
+    if status != .Completed { return .Pending }
+    match conclusion {
+        .Success => .Passed,
+        .Neutral | .Skipped => .Skipped,
+        .Other => .Failed,
+    }
+}
+
+pub fn status_context_state(state: ContextState) -> CheckState {
+    match state {
+        .Success => .Passed,
+        .Pending | .Expected => .Pending,
+        .Other => .Failed,
+    }
+}
+
+// Paginated (>100) check lists always read as pending, never as passed.
+pub fn aggregate_ci(has_pending: bool, has_failed: bool, has_passed: bool, has_next_page: bool) -> CiStatus {
+    if has_pending || has_next_page { return .Pending }
+    if has_failed { return .Failed }
+    if has_passed { .Passed } else { .Missing }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MergeableState {
+    Mergeable,
+    Conflicting,
+    Unknown,
+    Other,
+}
+
+pub fn pull_mergeable_retry(state: PullState, mergeable: MergeableState, attempts_left: u32) -> bool {
+    state == .Open && mergeable == .Unknown && attempts_left > 1
+}
+
+pub fn post_trust(is_bot: bool, in_allowed_bots: bool, trusted_association: bool) -> bool {
+    if is_bot { in_allowed_bots } else { trusted_association }
+}
+
+pub fn post_is_mine(same_account: bool, has_workflow_mark: bool) -> bool {
+    same_account && has_workflow_mark
+}
+
+pub fn include_review_post(has_body: bool, is_approved: bool, is_changes_requested: bool) -> bool {
+    has_body || is_approved || is_changes_requested
+}
+
+@derive(Copy, Eq, Hash)
+pub enum WaitUntil {
+    Change,
+    Checks,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PollOutcome {
+    Continue,
+    Done,
+    Timeout,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct PollResult {
+    outcome: PollOutcome
+    quiet: u32
+}
+
+// Poll until either the PR print changes or checks stabilize.
+// GitHub can briefly report an old commit or missing checks before checks start,
+// so missing/moved-head observations require 6 consecutive quiet polls while
+// settled passed/failed checks on the expected head require 2.
+pub fn poll_step(until: WaitUntil, print_changed: bool, pull_state: PullState,
+                 same_head: bool, ci: CiStatus, prior_quiet: u32, timed_out: bool) -> PollResult {
+    match until {
+        .Change => {
+            if print_changed { PollResult { outcome: .Done, quiet: 0 } }
+            else if timed_out { PollResult { outcome: .Timeout, quiet: 0 } }
+            else { PollResult { outcome: .Continue, quiet: 0 } }
+        },
+        .Checks => {
+            if pull_state != .Open {
+                return PollResult { outcome: .Done, quiet: prior_quiet }
+            }
+            let settled = !same_head || ci != .Pending
+            let next_quiet: u32 = if settled { prior_quiet + 1 } else { 0 }
+            let needed: u32 = if same_head && (ci is .Passed | .Failed) { 2 } else { 6 }
+            if next_quiet >= needed { PollResult { outcome: .Done, quiet: next_quiet } }
+            else if timed_out { PollResult { outcome: .Timeout, quiet: next_quiet } }
+            else { PollResult { outcome: .Continue, quiet: next_quiet } }
+        },
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum WaitFaultAction {
+    Retry,
+    Abort,
+}
+
+pub fn wait_fault_action(faults: u32, timed_out: bool) -> WaitFaultAction {
+    if faults >= 10 || timed_out { .Abort } else { .Retry }
+}
+
+@derive(Copy, Eq)
+pub struct PushFacts {
+    same_repo: bool = false
+    valid_branch: bool = false
+    valid_commit: bool = false
+    valid_was: bool = false
+    is_base_branch: bool = false
+    remote_matches_commit: bool = false
+    remote_matches_was: bool = false
+    has_was: bool = false
+    is_ancestor: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PushDecision {
+    Execute,
+    AlreadyComplete,
+    DenyWrongRepo,
+    DenyInvalidBranch,
+    DenyInvalidCommit,
+    DenyBaseBranch,
+    DenyBranchMoved,
+    DenyHistoryChanged,
+}
+
+// Workflows never push to the protected base branch or overwrite a branch moved
+// by another writer. A retry after an already-landed commit succeeds as a no-op.
+pub fn decide_push(f: PushFacts) -> PushDecision {
+    if !f.same_repo { return .DenyWrongRepo }
+    if !f.valid_branch { return .DenyInvalidBranch }
+    if !f.valid_commit || !f.valid_was { return .DenyInvalidCommit }
+    if f.is_base_branch { return .DenyBaseBranch }
+    if f.remote_matches_commit { return .AlreadyComplete }
+    if !f.remote_matches_was { return .DenyBranchMoved }
+    if f.has_was && !f.is_ancestor { return .DenyHistoryChanged }
+    .Execute
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PushVerifyDecision {
+    Confirmed,
+    Unverified,
+}
+
+pub fn verify_push(remote_matches_commit: bool) -> PushVerifyDecision {
+    if remote_matches_commit { .Confirmed } else { .Unverified }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum OpenPullDecision {
+    Create,
+    ReuseExisting,
+    ConflictForeign,
+}
+
+// Reuse an existing pull request only if it is the sole PR on the branch, is still
+// open and carries this run's ownership marker.
+pub fn decide_open_pull(row_count: u32, first_open: bool, marker_matches: bool) -> OpenPullDecision {
+    if row_count == 0 { return .Create }
+    if row_count == 1 && first_open && marker_matches { .ReuseExisting } else { .ConflictForeign }
+}
+
+@derive(Copy, Eq)
+pub struct ReadyFacts {
+    pull_state: PullState = .Absent
+    same_head: bool = false
+    ci: CiStatus = .Missing
+    is_fork: bool = false
+    same_author: bool = false
+    mergeable: MergeableState = .Unknown
+    is_draft: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ReadyDecision {
+    MarkReady,
+    AlreadyReady,
+    DenyNotOpen,
+    DenyHeadChanged,
+    DenyChecks,
+    DenyNotOwner,
+    DenyConflicting,
+    DenyMergeUnknown,
+}
+
+// Incomplete or ambiguous evidence (pending/failed CI, unknown mergeability) or a
+// moved head commit can never authorize marking a draft pull request ready.
+pub fn decide_ready_pull(f: ReadyFacts) -> ReadyDecision {
+    if f.pull_state != .Open { return .DenyNotOpen }
+    if !f.same_head { return .DenyHeadChanged }
+    if f.ci is .Failed | .Pending { return .DenyChecks }
+    if f.is_fork || !f.same_author { return .DenyNotOwner }
+    if f.mergeable == .Conflicting { return .DenyConflicting }
+    if f.mergeable == .Unknown { return .DenyMergeUnknown }
+    if f.is_draft { .MarkReady } else { .AlreadyReady }
+}
+
+// A draft can be marked ready before it can be merged. The later write
+// requires fresh evidence from both GitHub and the local review ledger.
+@derive(Copy, Eq)
+pub enum MergeDecision { Merge, AlreadyMerged, Changed, NotReady, Blocked, ReviewNeeded }
+
+pub fn decide_merge_pull(f: ReadyFacts, same_base: bool, has_merge: bool, clean: bool,
+                         review_ok: bool, threads_clear: bool, review_needed: bool) -> MergeDecision {
+    if !same_base || !f.same_head || f.is_fork || !f.same_author { return .Changed }
+    if f.pull_state == .Merged && has_merge { return .AlreadyMerged }
+    if decide_ready_pull(f) != .AlreadyReady || f.mergeable != .Mergeable { return .NotReady }
+    if !clean || !review_ok || !threads_clear { return .Blocked }
+    if review_needed { return .ReviewNeeded }
+    .Merge
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CommentDecision {
+    Post,
+    AlreadyPosted,
+}
+
+pub fn decide_comment(marker_present_by_account: bool) -> CommentDecision {
+    if marker_present_by_account { .AlreadyPosted } else { .Post }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ReplyDecision {
+    Noop,
+    ReplyOnly,
+    ResolveOnly,
+    ReplyAndResolve,
+    DenyOutsideRepo,
+}
+
+// On retry after a partial failure where the reply landed before thread resolution,
+// ResolveOnly resolves the thread without posting a duplicate reply.
+pub fn decide_reply(thread_found: bool, same_repo: bool, marker_present: bool,
+                    want_resolve: bool, already_resolved: bool) -> ReplyDecision {
+    if !thread_found || !same_repo { return .DenyOutsideRepo }
+    let post_reply = !marker_present
+    let do_resolve = want_resolve && !already_resolved
+    if post_reply && do_resolve { return .ReplyAndResolve }
+    if post_reply { return .ReplyOnly }
+    if do_resolve { return .ResolveOnly }
+    .Noop
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AccountSafety {
+    Allow,
+    DenyWorkBoundary,
+    DenyMissingConfig,
+}
+
+pub fn account_boundary(is_work_owner: bool, is_work_account: bool,
+                        has_repo: bool, has_account: bool) -> AccountSafety {
+    if is_work_owner || is_work_account { return .DenyWorkBoundary }
+    if !has_repo || !has_account { return .DenyMissingConfig }
+    .Allow
+}

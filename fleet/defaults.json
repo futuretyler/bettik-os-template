@@ -1,0 +1,5 @@
+{
+    "warnFreeGiB": 30,
+    "stopFreeGiB": 10,
+    "maxWorkers": 2
+}

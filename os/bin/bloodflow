@@ -1,0 +1,10 @@
+#!/bin/sh
+# bloodflow for personal projects. Its runs are in a folder of their own, apart from the work runs in ~/.bloodflow.
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+# The workflows call `os`. Another workspace can have a program with the same name.
+PATH="$here/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
+BLOODFLOW_HOME="${PERSONAL_BLOODFLOW_HOME:-$HOME/.bloodflow-personal}" # The first name is for the tests.
+# Another bloodflow can be the one on the PATH, so the next commands in an answer have the path of this one.
+BLOODFLOW_PROGRAM="$here/bin/bloodflow"
+export PATH BLOODFLOW_HOME BLOODFLOW_PROGRAM
+exec node --disable-warning=ExperimentalWarning "$here/tools/home/bloodflow.mjs" "$@"

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts the dashboard for the runs of bloodflow. Each option goes to it.
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+if [ ! -d "$here/tools/workflow-tui/node_modules" ]; then
+    echo "The dashboard is not installed. Run: pnpm --dir '$here/tools/workflow-tui' install" >&2
+    exit 1
+fi
+# A warning of Node would write over the screen.
+exec node --disable-warning=ExperimentalWarning "$here/tools/workflow-tui/src/index.ts" "$@"

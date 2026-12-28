@@ -1,0 +1,37 @@
+namespace decision
+
+@derive(Copy, Eq, Hash)
+enum Workflow { ReviewTask, VerifyDeploy, PrReview, PrWatch, BuildPr, Other }
+
+@derive(Copy, Eq, Hash)
+enum TaskReviewStatus { Absent, Pass, Flag, Blocked, Other }
+
+@derive(Copy, Eq, Hash)
+enum Verdict { Absent, Verified, Failed, NotVerified, Approve, RequestChanges, Incomplete, Other }
+
+@derive(Copy, Eq, Hash)
+enum WatchState { Absent, Merged, Closed, Expired, Other }
+
+@derive(Copy, Eq)
+struct Outcome {
+    status: TaskReviewStatus = .Absent
+    verdict: Verdict = .Absent
+    state: WatchState = .Absent
+}
+
+// Only a completed run with an accepted workflow result can advance a task.
+// Queue settlement, the weekly scorecard and the dashboard share this rule.
+fn workflow_advances(workflow: Workflow, run_status: RunStatus, outcome: Outcome) -> bool {
+    if run_status != .Completed { return false }
+    match workflow {
+        .ReviewTask => outcome.status == .Pass,
+        .VerifyDeploy => outcome.verdict == .Verified,
+        .PrReview => outcome.verdict == .Approve,
+        .PrWatch => outcome.state == .Merged,
+        .BuildPr | .Other => true,
+    }
+}
+
+fn settlement_action(workflow: Workflow, run_status: RunStatus, outcome: Outcome) -> Action {
+    if workflow_advances(workflow, run_status, outcome) { .Succeed } else { .Fail }
+}

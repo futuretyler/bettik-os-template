@@ -1,0 +1,933 @@
+namespace decision
+
+// The host indexes these tables by name. Positive transition results are 1-based
+// destination states. Zero is reserved for permission checks, denials are negative.
+const STATES: [State; 6] = [.Draft, .Approved, .Working, .Review, .Failed, .Done]
+const ACTIONS: [Action; 10] = [.Approve, .Revise, .Depend, .Block, .Unblock, .Start, .Retry, .Finish, .Succeed, .Fail]
+const KINDS: [Kind; 3] = [.Manual, .Build, .Workflow]
+const SCOPES: [Scope; 3] = [.Manual, .Read, .All]
+const MODES: [Mode; 4] = [.Manual, .Read, .Write, .Manage]
+
+fn code(result: Result) -> i32 {
+    match result {
+        .Allow => 0, .Conflict => -1, .NotApproved => -2, .Duplicate => -3, .Scope => -4,
+        .Blocked => -5, .Waiting => -6, .Paused => -7, .Pending => -8, .MissingMerge => -9,
+        .Changed => -10, .Review => -11, .Owned => -12, .Capacity => -13,
+    }
+}
+
+@export("transition")
+pub fn transition(from_state: u32, event: u32, kind: u32, blocked: bool, waiting: bool, paused: bool,
+                  restricted: bool, merged: bool, has_merge: bool, same_head: bool, reviewed: bool) -> i32 {
+    let state = STATES[from_state.to_u64()]
+    let action = ACTIONS[event.to_u64()]
+    let facts = Facts { kind: KINDS[kind.to_u64()], blocked, waiting, paused, restricted, merged, has_merge, same_head, reviewed }
+    let result = decide(state, action, facts)
+    if result != .Allow { return code(result) }
+    match advance(state, action) {
+        .Draft => 1, .Approved => 2, .Working => 3, .Review => 4, .Failed => 5, .Done => 6,
+    }
+}
+
+@export("authorize")
+pub fn authorize(scope: u32, mode: u32, owned: bool, paused: bool) -> i32 {
+    code(access(SCOPES[scope.to_u64()], MODES[mode.to_u64()], owned, paused))
+}
+
+@export("readiness")
+pub fn readiness(state: u32, kind: u32, blocked: bool, waiting: bool, paused: bool, restricted: bool, reviewed: bool) -> i32 {
+    let current = STATES[state.to_u64()]
+    let result = blocker(current, Facts { kind: KINDS[kind.to_u64()], blocked, waiting, paused, restricted, reviewed })
+    if result != .Allow { return code(result) }
+    if current is .Approved { 1 } else { 0 }
+}
+
+@export("dispatchable")
+pub fn dispatchable(kind: u32, ready: bool, owned: bool) -> bool {
+    ready && !owned && KINDS[kind.to_u64()] != .Manual
+}
+
+@export("slots")
+pub fn slots(active: u32, maximum: u32) -> u32 { available(active, maximum) }
+
+@export("agent")
+pub fn agent(read_only: bool, builder: bool, active: u32, maximum: u32) -> i32 {
+    code(admit(read_only, builder, active, maximum))
+}
+
+@export("recovery")
+pub fn recovery(finished: bool, driver: bool, worker: bool, starting: bool, read_only: bool, force: bool) -> i32 {
+    match recover(Job { finished, driver, worker, starting }, read_only, force) {
+        .Wait => 0, .Collect => 1, .Retry => 2, .Inspect => 3,
+    }
+}
+
+const RUN_STATES: [RunStatus; 6] = [.Running, .Waiting, .Stuck, .Completed, .Failed, .Unknown]
+const RUN_EVENTS: [RunEvent; 8] = [.Claim, .Answer, .Cancel, .Fault, .Wait, .Completed, .Failed, .Unknown]
+const REPLIES: [ProgramReply; 4] = [.BadInput, .Step, .Done, .Failed]
+const RUN_MODES: [RunMode; 3] = [.Prepare, .Live, .Trial]
+const STEP_KINDS: [StepKind; 6] = [.Command, .Agent, .Write, .Message, .Ask, .Sleep]
+
+fn run_code(change: RunChange) -> i32 {
+    match change {
+        .Conflict => -1,
+        .Busy => -2,
+        .Set(next) => match next {
+            .Running => 1, .Waiting => 2, .Stuck => 3, .Completed => 4, .Failed => 5, .Unknown => 6,
+        },
+    }
+}
+
+// Zero means a live run. Trials supply the 1-based state of the source.
+@export("run_start")
+pub fn run_start(source: u32, same_workflow: bool) -> i32 {
+    let past: Option<RunStatus> = if source == 0 { .None } else { .Some(RUN_STATES[source.to_u64() - 1]) }
+    run_code(initial_run(past, same_workflow))
+}
+
+@export("run_change")
+pub fn run_change(state: u32, event: u32, ended: bool, busy: bool, current_question: bool) -> i32 {
+    if ended { return -1 }
+    run_code(change_run(RUN_STATES[state.to_u64()], RUN_EVENTS[event.to_u64()], busy, current_question))
+}
+
+@export("run_ended")
+pub fn run_ended(state: u32) -> bool { terminal(RUN_STATES[state.to_u64()]) }
+
+@export("program_reply")
+pub fn program_reply(reply: u32, mode: u32, consumed: u32, recorded: u32, open: bool, same_request: bool) -> i32 {
+    match on_reply(REPLIES[reply.to_u64()], RUN_MODES[mode.to_u64()], consumed, recorded, open, same_request) {
+        .Create => 0, .InvalidInput => 1, .Drift => 2, .Request => 3, .Completed => 4, .Failed => 5, .Unknown => 6,
+    }
+}
+
+@export("step_action")
+pub fn step_action(kind: u32, open: bool, trial: bool, matched: bool, read_only: bool,
+                   restricted: bool, fresh: bool, foreign_session: bool) -> i32 {
+    let facts = StepFacts { open, trial, matched, read_only, restricted, fresh, foreign_session }
+    match plan_step(STEP_KINDS[kind.to_u64()], facts) {
+        .Wait => 0, .Write => 1, .Sleep => 2, .Launch => 3, .Attach => 4, .Reuse => 5,
+        .Simulate => 6, .SimulateMessage => 7, .MissingAnswer => 8, .Unsafe => 9, .MissingCommand => 10,
+        .Unrestricted => 11, .NeedFresh => 12, .ForeignSession => 13, .Deliver => 14,
+    }
+}
+
+@export("job_action")
+pub fn job_action(finished: bool, read_only: bool, open: bool, force: bool, retried: bool) -> i32 {
+    match after_job(finished, read_only, open, force, retried) {
+        .Collect => 0, .Retry => 1, .Inspect => 2, .Exhausted => 3,
+    }
+}
+
+@export("message_action")
+pub fn message_action(addressed: bool, client: bool, open: bool) -> i32 {
+    match plan_message(addressed, client, open) {
+        .NoAddress => 0, .NoClient => 1, .Launch => 2, .Attach => 3,
+    }
+}
+
+@export("thread_action")
+pub fn thread_action(known: bool, pending: bool, retry: bool, pauses: u32) -> i32 {
+    match check_thread(known, pending, retry, pauses) {
+        .Unavailable => 0, .Blocked => 1, .Wait => 2, .Send => 3,
+    }
+}
+
+const DELIVERIES: [Delivery; 5] = [.Ineligible, .Missed, .Sending, .Uncertain, .Sent]
+
+fn delivery_code(status: Delivery) -> i32 {
+    match status {
+        .Ineligible => 0, .Missed => 1, .Sending => 2, .Uncertain => 3, .Sent => 4,
+    }
+}
+
+@export("message_result")
+pub fn message_result(finished: bool, code: u32, late: bool) -> i32 {
+    delivery_code(delivery_result(finished, code, late))
+}
+
+@export("message_status")
+pub fn message_status(trial: bool, addressed: bool, failed: bool, uncertain: bool, saved: u32,
+                      finished: bool, driver: bool, worker: bool, starting: bool, code: u32) -> i32 {
+    let receipt: Option<Delivery> = if saved == 0 { .None } else { .Some(DELIVERIES[saved.to_u64()]) }
+    let job = Job { finished, driver, worker, starting }
+    delivery_code(delivery_status(trial, addressed, failed, uncertain, receipt, job, code))
+}
+
+@export("retry_message")
+pub fn retry_message(status: u32, sent: bool, unsent: bool, client: bool) -> i32 {
+    match redeliver(DELIVERIES[status.to_u64()], sent, unsent, client) {
+        .Invalid => 0, .Absent => 1, .AlreadySent => 2, .Busy => 3, .Check => 4,
+        .Confirm => 5, .MissingClient => 6, .Send => 7,
+    }
+}
+
+@export("retry_receipt")
+pub fn retry_receipt(action: u32) -> i32 {
+    let actions = [Redelivery.Invalid, .Absent, .AlreadySent, .Busy, .Check, .Confirm, .MissingClient, .Send]
+    match receipt_for(actions[action.to_u64()]) {
+        .None => 0,
+        .Some(status) => delivery_code(status),
+    }
+}
+
+const GRADES: [Grade; 3] = [.Absent, .Pass, .Fail]
+
+@export("include_case")
+pub fn include_case_binding(linked: bool, protected_case: bool) -> bool { include_case(linked, protected_case) }
+
+@export("control_limit")
+pub fn control_limit_binding(sources: u32) -> u32 { control_limit(sources) }
+
+fn trial_status(status: u32) -> Option<RunStatus> {
+    if status == 0 { .None } else { .Some(RUN_STATES[status.to_u64() - 1]) }
+}
+
+@export("expectation")
+pub fn expectation(original: bool, existing: bool, reason: bool) -> i32 {
+    match expectation_action(original, existing, reason) {
+        .AlreadyPasses => 0, .Create => 1, .Replace => 2, .NeedReason => 3, .NoRule => 4,
+    }
+}
+
+@export("trial_score")
+pub fn trial_score(status: u32, unchanged_control: bool, automatic: u32, review: u32) -> i32 {
+    match score_trial(trial_status(status), unchanged_control, GRADES[automatic.to_u64()], GRADES[review.to_u64()]) {
+        .Missing => 0, .Incomplete => 1, .Unjudged => 2, .Unchanged => 3,
+        .AutomaticPass => 4, .AutomaticFail => 5, .ReviewPass => 6, .ReviewFail => 7,
+    }
+}
+
+@export("replay_result")
+pub fn replay_result(corrected: bool, same: bool, checks: u32, passed: u32) -> i32 {
+    match replay_action(corrected, same, checks, passed) {
+        .Control => 0, .Passed => 1, .Blocked => 2,
+    }
+}
+
+@export("judgment")
+pub fn judgment(status: u32, latest: bool, same: bool, selection: u32) -> i32 {
+    let choices = [Selection.Missing, .Automatic, .Reviewed, .Open]
+    match judge_trial(trial_status(status), latest, same, choices[selection.to_u64()]) {
+        .Incomplete => 0, .Stale => 1, .Unchanged => 2, .SelectCase => 3,
+        .Automatic => 4, .AlreadyJudged => 5, .Record => 6,
+    }
+}
+
+@export("evidence_ready")
+pub fn evidence_ready(unclassified: bool, superseded: bool, required: u32, passed: u32) -> bool {
+    replay_ready(Candidate { unclassified, superseded, required, passed })
+}
+
+// Positive codes permit a human approval, negative codes explain the refusal.
+@export("approval")
+pub fn approval(previous: bool, unclassified: bool, superseded: bool, uncovered: bool, required: u32, passed: u32) -> i32 {
+    match approval_for(Candidate { previous, unclassified, superseded, uncovered, required, passed }) {
+        .Rollback => 1, .NoCases => 2, .Eligible => 3,
+        .Classify => -1, .Superseded => -2, .MissingProposal => -3, .ReplayRequired => -4,
+    }
+}
+
+const WORKFLOWS: [Workflow; 6] = [.ReviewTask, .VerifyDeploy, .PrReview, .PrWatch, .BuildPr, .Other]
+const TASK_REVIEW_STATUSES: [TaskReviewStatus; 5] = [.Absent, .Pass, .Flag, .Blocked, .Other]
+const VERDICTS: [Verdict; 8] = [.Absent, .Verified, .Failed, .NotVerified, .Approve, .RequestChanges, .Incomplete, .Other]
+const WATCH_STATES: [WatchState; 5] = [.Absent, .Merged, .Closed, .Expired, .Other]
+const REVIEW_STATES: [ReviewState; 7] = [
+    .MissingCommit, .ValidBuild, .ValidReview, .MissingReview, .RejectedReview, .StaleApproval, .DifferentCommit,
+]
+const PULL_STATES: [PullState; 5] = [.Absent, .Open, .Closed, .Merged, .Other]
+
+fn review_state_code(state: ReviewState) -> i32 {
+    match state {
+        .MissingCommit => 0, .ValidBuild => 1, .ValidReview => 2, .MissingReview => 3,
+        .RejectedReview => 4, .StaleApproval => 5, .DifferentCommit => 6,
+    }
+}
+
+fn outcome_of(status: u32, verdict: u32, state: u32) -> Outcome {
+    Outcome {
+        status: TASK_REVIEW_STATUSES[status.to_u64()],
+        verdict: VERDICTS[verdict.to_u64()],
+        state: WATCH_STATES[state.to_u64()],
+    }
+}
+
+@export("workflow_advances")
+pub fn workflow_advances_binding(workflow: u32, run_status: u32, out_status: u32, out_verdict: u32, out_state: u32) -> bool {
+    workflow_advances(WORKFLOWS[workflow.to_u64()], RUN_STATES[run_status.to_u64()], outcome_of(out_status, out_verdict, out_state))
+}
+
+@export("settlement_action")
+pub fn settlement_action_binding(workflow: u32, run_status: u32, out_status: u32, out_verdict: u32, out_state: u32) -> i32 {
+    match settlement_action(WORKFLOWS[workflow.to_u64()], RUN_STATES[run_status.to_u64()], outcome_of(out_status, out_verdict, out_state)) {
+        .Succeed => 1,
+        _ => 0,
+    }
+}
+
+@export("initial_review_state")
+pub fn initial_review_state_binding(has_commit: bool, build_status: u32, corrective: bool, same_commit: bool) -> i32 {
+    let build = BuildEvidence { status: trial_status(build_status), corrective, same_commit }
+    review_state_code(initial_review_state(has_commit, build))
+}
+
+@export("apply_review")
+pub fn apply_review_binding(current: u32, review_status: u32, verdict: u32, same_commit: bool, stale: bool) -> i32 {
+    let review = ReviewEvidence {
+        status: trial_status(review_status), verdict: VERDICTS[verdict.to_u64()], same_commit, stale,
+    }
+    review_state_code(apply_review(REVIEW_STATES[current.to_u64()], review))
+}
+
+@export("review_validity")
+pub fn review_validity_binding(has_commit: bool, build_status: u32, corrective: bool, build_same_commit: bool,
+                               review_status: u32, verdict: u32, review_same_commit: bool, stale: bool) -> i32 {
+    let build = BuildEvidence { status: trial_status(build_status), corrective, same_commit: build_same_commit }
+    let review = ReviewEvidence {
+        status: trial_status(review_status), verdict: VERDICTS[verdict.to_u64()], same_commit: review_same_commit, stale,
+    }
+    review_state_code(review_validity(has_commit, build, review))
+}
+
+@export("review_valid")
+pub fn review_valid_binding(state: u32) -> bool {
+    REVIEW_STATES[state.to_u64()].valid()
+}
+
+@export("head_update")
+pub fn head_update_binding(workflow: u32, run_status: u32, out_status: u32, out_verdict: u32, out_state: u32,
+                           has_pr: bool, has_head: bool, stale: bool) -> i32 {
+    match head_update(WORKFLOWS[workflow.to_u64()], RUN_STATES[run_status.to_u64()],
+                      outcome_of(out_status, out_verdict, out_state), has_pr, has_head, stale) {
+        .Ignore => 0, .KeepStale => 1, .Update => 2,
+    }
+}
+
+@export("task_needs_review")
+pub fn task_needs_review_binding(state: u32, kind: u32, same_head: bool, review_state: u32) -> bool {
+    task_needs_review(STATES[state.to_u64()], KINDS[kind.to_u64()], same_head, REVIEW_STATES[review_state.to_u64()])
+}
+
+@export("finish_build")
+pub fn finish_build_binding(from_state: u32, has_pr: bool, same_pr: bool, pull_state: u32, has_merge_commit: bool,
+                            has_task_head: bool, has_pull_head: bool, same_head: bool, review_state: u32) -> i32 {
+    let state = STATES[from_state.to_u64()]
+    let merge = MergeEvidence {
+        has_pr, same_pr, pull_state: PULL_STATES[pull_state.to_u64()],
+        has_merge_commit, has_task_head, has_pull_head, same_head,
+    }
+    let result = finish_build(state, merge, REVIEW_STATES[review_state.to_u64()])
+    if result != .Allow { return code(result) }
+    match advance(state, .Finish) {
+        .Draft => 1, .Approved => 2, .Working => 3, .Review => 4, .Failed => 5, .Done => 6,
+    }
+}
+
+const LAUNCH_WORKFLOWS: [LaunchWorkflow; 9] = [
+    .Manual, .PlanDelivery, .SplitTask, .ReviewTask, .VerifyDeploy, .PrReview, .PrWatch, .BuildPr, .Other,
+]
+
+@export("launch_access_mode")
+pub fn launch_access_mode_binding(workflow: u32, post: bool, trial: bool, fresh: bool, cancel: bool) -> i32 {
+    match launch_access_mode(LAUNCH_WORKFLOWS[workflow.to_u64()], post, trial, fresh, cancel) {
+        .Skip => 0,
+        .Require(.Manual) => 1,
+        .Require(.Read) => 2,
+        .Require(.Write) => 3,
+        .Require(.Manage) => 4,
+    }
+}
+
+@export("resource_key")
+pub fn resource_key_binding(workflow: u32, has_pr: bool) -> i32 {
+    match resource_key(LAUNCH_WORKFLOWS[workflow.to_u64()], has_pr) {
+        .PullRequest => 0,
+        .TaskText => 1,
+        .FullInput => 2,
+    }
+}
+
+@export("decide_request_key")
+pub fn decide_request_key_binding(has_request: bool, valid_key: bool, found: bool,
+                                  same_workflow: bool, same_input: bool, same_reply_to: bool) -> i32 {
+    let facts = RequestKeyFacts { has_request, valid_key, found, same_workflow, same_input, same_reply_to }
+    match decide_request_key(facts) {
+        .Create => 0,
+        .Reuse => 1,
+        .InvalidKey => 2,
+        .Conflict => 3,
+    }
+}
+
+@export("decide_task_launch")
+pub fn decide_task_launch_binding(state: u32, kind: u32) -> i32 {
+    match decide_task_launch(STATES[state.to_u64()], KINDS[kind.to_u64()]) {
+        .NotApproved => 0,
+        .NeedsRetry => 1,
+        .AlreadyStarted => 2,
+        .StartManual => 3,
+        .StartWorkflow => 4,
+    }
+}
+
+@export("parent_authorized")
+pub fn parent_authorized_binding(workflow: u32, has_parent: bool, parent_found: bool, same_target: bool,
+                                 parent_is_watcher: bool, parent_running: bool, step_open: bool,
+                                 step_is_fix: bool, same_payload: bool, same_pr: bool) -> bool {
+    let facts = ParentFacts {
+        has_parent, parent_found, same_target, parent_is_watcher, parent_running,
+        step_open, step_is_fix, same_payload, same_pr,
+    }
+    parent_authorized(LAUNCH_WORKFLOWS[workflow.to_u64()], facts)
+}
+
+@export("launch_authorize")
+pub fn launch_authorize_binding(workflow: u32, trial: bool, active_duplicate: bool,
+                                has_parent: bool, parent_found: bool, same_target: bool,
+                                parent_is_watcher: bool, parent_running: bool, step_open: bool,
+                                step_is_fix: bool, same_payload: bool, same_pr: bool,
+                                is_task_request: bool, task_found: bool, task_attempt_matches: bool,
+                                task_workflow_matches: bool, task_payload_matches: bool, task_start_denied: bool,
+                                project_claimed: bool, matching_task_found: bool, matching_task_start_denied: bool,
+                                generated_task_file: bool, has_open_build_task: bool) -> i32 {
+    let parent = ParentFacts {
+        has_parent, parent_found, same_target, parent_is_watcher, parent_running,
+        step_open, step_is_fix, same_payload, same_pr,
+    }
+    let facts = LaunchFacts {
+        trial, active_duplicate, parent, is_task_request, task_found,
+        task_attempt_matches, task_workflow_matches, task_payload_matches, task_start_denied,
+        project_claimed, matching_task_found, matching_task_start_denied,
+        generated_task_file, has_open_build_task,
+    }
+    match launch_authorize(LAUNCH_WORKFLOWS[workflow.to_u64()], facts) {
+        .AllowTrial => 0, .AllowQueued => 1, .AllowDirect => 2, .AllowDirectChecked => 3, .AllowWatcherFix => 4,
+        .DenyDuplicate => 5, .DenyParentScope => 6, .DenyTaskNotFound => 7, .DenyTaskConflict => 8,
+        .DenyTaskStart => 9, .DenyQueueWatch => 10, .DenyQueueTask => 11, .DenyQueueSplit => 12, .DenyQueueTarget => 13,
+    }
+}
+
+@export("allow_build_intake")
+pub fn allow_build_intake_binding(is_build: bool, from_split: bool, has_duplicate: bool) -> i32 {
+    code(allow_build_intake(is_build, from_split, has_duplicate))
+}
+
+const FINDING_LEVELS: [FindingLevel; 5] = [.Blocker, .ShouldFix, .FollowUp, .Nit, .Other]
+const FINDING_STATES: [FindingState; 3] = [.Pending, .Recorded, .Dismissed]
+const TRIAGE_ACTIONS: [TriageAction; 2] = [.Classify, .Dismiss]
+const LAYERS: [PreventionLayer; 5] = [.Codebase, .StaticAnalysis, .Verification, .Bloodflow, .Prose]
+const PROPOSAL_STATES: [ProposalState; 7] = [.Proposed, .Approved, .Shipped, .Reopened, .Deferred, .Rejected, .Superseded]
+const PROPOSAL_ACTIONS: [ProposalAction; 5] = [.Approve, .Defer, .Reject, .Finish, .BloodflowShip]
+
+fn signal_code(signal: SignalKind) -> i32 {
+    match signal {
+        .None => 0, .AgentReview => 1, .HumanReview => 2, .AfterMerge => 3,
+    }
+}
+
+@export("post_signal")
+pub fn post_signal_binding(trusted: bool, mine: bool, has_id: bool, has_text_type: bool,
+                           has_body: bool, changes_requested: bool, is_bot: bool) -> i32 {
+    signal_code(post_signal(trusted, mine, has_id, has_text_type, has_body, changes_requested, is_bot))
+}
+
+@export("review_finding_signal")
+pub fn review_finding_signal_binding(no_error: bool, level: u32) -> i32 {
+    signal_code(review_finding_signal(no_error, FINDING_LEVELS[level.to_u64()]))
+}
+
+@export("settled_signal")
+pub fn settled_signal_binding(workflow: u32, trial: bool, status: u32,
+                              output_match: bool, check_failed: bool, valid_check: bool) -> i32 {
+    signal_code(settled_signal(LAUNCH_WORKFLOWS[workflow.to_u64()], trial, RUN_STATES[status.to_u64()],
+                               output_match, check_failed, valid_check))
+}
+
+@export("attach_run_evidence")
+pub fn attach_run_evidence_binding(has_run: bool, run_found: bool, is_trial: bool, has_target: bool,
+                                   same_target: bool, has_step: bool, step_found: bool) -> i32 {
+    let facts = AttachFacts { has_run, run_found, is_trial, has_target, same_target, has_step, step_found }
+    match attach_run_evidence(facts) {
+        .None => 0, .Attach => 1, .StepNeedsRun => 2, .UnknownRun => 3,
+        .TrialRejected => 4, .MissingTarget => 5, .TargetMismatch => 6, .MissingStep => 7,
+    }
+}
+
+@export("record_event_action")
+pub fn record_event_action_binding(existing_found: bool, same_target: bool, same_category: bool,
+                                   same_source: bool, same_run: bool, same_step: bool) -> i32 {
+    match record_event_action(existing_found, same_target, same_category, same_source, same_run, same_step) {
+        .Create => 0, .Reuse => 1, .Conflict => 2,
+    }
+}
+
+@export("triage_finding")
+pub fn triage_finding_binding(state: u32, has_category: bool, action: u32, has_extra_fields: bool) -> i32 {
+    match triage_finding(FINDING_STATES[state.to_u64()], has_category, TRIAGE_ACTIONS[action.to_u64()], has_extra_fields) {
+        .ConfirmPending => 0, .TagExisting => 1, .Dismiss => 2, .ExtraFieldsRejected => 3, .AlreadyChecked => 4,
+    }
+}
+
+@export("review_cursor_due")
+pub fn review_cursor_due_binding(is_local: bool, has_row: bool, has_more: bool, elapsed_day: bool) -> bool {
+    review_cursor_due(is_local, has_row, has_more, elapsed_day)
+}
+
+@export("advance_review_cursor")
+pub fn advance_review_cursor_binding(is_local: bool, matches_from: bool, valid_through: bool,
+                                     ge_from: bool, more: bool, eq_from: bool) -> i32 {
+    match advance_review_cursor(is_local, matches_from, valid_through, ge_from, more, eq_from) {
+        .Advance => 0, .LocalRejected => 1, .CursorChanged => 2, .InvalidPosition => 3,
+    }
+}
+
+// 0 = valid, -1 = unexpected/duplicate skip, 1..5 = missing stronger layer (1-based index).
+@export("check_prevention_layer")
+pub fn check_prevention_layer_binding(layer: u32, skip_mask: u32, duplicate_skip: bool, unknown_skip: bool) -> i32 {
+    match check_prevention_layer(LAYERS[layer.to_u64()], skip_mask, duplicate_skip, unknown_skip) {
+        .Valid => 0,
+        .UnexpectedSkip => -1,
+        .MissingSkip(missing) => (layer_rank(missing) + 1).to_i32(),
+    }
+}
+
+@export("proposal_eligibility")
+pub fn proposal_eligibility_binding(layer: u32, has_target: bool, has_workflow: bool, has_version: bool,
+                                    version_approved: bool, has_linked_correction: bool,
+                                    has_confirmed_evidence: bool, has_open_proposal: bool) -> i32 {
+    let facts = ProposalEligibilityFacts {
+        layer: LAYERS[layer.to_u64()], has_target, has_workflow, has_version,
+        version_approved, has_linked_correction, has_confirmed_evidence, has_open_proposal,
+    }
+    match proposal_eligibility(facts) {
+        .Eligible => 0, .MissingTarget => 1, .NeedWorkflowVersion => 2, .AlreadyApproved => 3,
+        .NeedLinkedCorrection => 4, .WorkflowOnlyBloodflow => 5, .NoConfirmedEvidence => 6, .OpenProposalExists => 7,
+    }
+}
+
+// Positive codes 1..7 are new ProposalState; negative codes explain refusal.
+@export("decide_proposal_action")
+pub fn decide_proposal_action_binding(state: u32, action: u32, is_workflow: bool,
+                                      has_reason: bool, has_ref: bool, has_proof: bool) -> i32 {
+    match decide_proposal_action(PROPOSAL_STATES[state.to_u64()], PROPOSAL_ACTIONS[action.to_u64()],
+                                 is_workflow, has_reason, has_ref, has_proof) {
+        .Set(.Proposed) => 1, .Set(.Approved) => 2, .Set(.Shipped) => 3, .Set(.Reopened) => 4,
+        .Set(.Deferred) => 5, .Set(.Rejected) => 6, .Set(.Superseded) => 7,
+        .BloodflowOnlyShip => -1, .NeedsApproval => -2, .MissingRef => -3, .MissingProof => -4,
+        .UseBloodflowApprove => -5, .AlreadyDecided => -6, .MissingReason => -7,
+    }
+}
+
+@export("should_supersede_shipped")
+pub fn should_supersede_shipped_binding(same_scope: bool, same_category: bool, same_workflow: bool,
+                                        different_id: bool, state: u32) -> bool {
+    should_supersede_shipped(same_scope, same_category, same_workflow, different_id, PROPOSAL_STATES[state.to_u64()])
+}
+
+@export("should_supersede_candidate")
+pub fn should_supersede_candidate_binding(same_workflow: bool, state: u32,
+                                          shares_correction: bool, different_version: bool) -> bool {
+    should_supersede_candidate(same_workflow, PROPOSAL_STATES[state.to_u64()], shares_correction, different_version)
+}
+
+@export("should_reopen_fix")
+pub fn should_reopen_fix_binding(state: u32, has_shipped: bool, same_category: bool, target_in_scope: bool,
+                                 incident_after_shipped: bool, incident_after_decision: bool,
+                                 is_workflow_fix: bool, same_workflow: bool, has_run_version: bool,
+                                 run_version: u32, fix_version: u32, has_next_version: bool, next_version: u32) -> bool {
+    let facts = ReopenFacts {
+        state: PROPOSAL_STATES[state.to_u64()], has_shipped, same_category, target_in_scope,
+        incident_after_shipped, incident_after_decision, is_workflow_fix, same_workflow,
+        has_run_version, run_version, fix_version, has_next_version, next_version,
+    }
+    should_reopen_fix(facts)
+}
+
+@export("version_attributed_to_fix")
+pub fn version_attributed_to_fix_binding(run_version: u32, fix_version: u32,
+                                         has_next_version: bool, next_version: u32) -> bool {
+    version_attributed_to_fix(run_version, fix_version, has_next_version, next_version)
+}
+
+@export("finding_closed_by_fix")
+pub fn finding_closed_by_fix_binding(same_category: bool, target_in_scope: bool, is_workflow_fix: bool,
+                                     linked_example: bool, shipped_ge_incident: bool) -> bool {
+    finding_closed_by_fix(same_category, target_in_scope, is_workflow_fix, linked_example, shipped_ge_incident)
+}
+
+@export("is_recurring")
+pub fn is_recurring_binding(distinct_incidents: u32) -> bool { is_recurring(distinct_incidents) }
+
+@export("workflow_flagged")
+pub fn workflow_flagged_binding(open_findings: u32) -> bool { workflow_flagged(open_findings) }
+
+@export("class_needs_attention")
+pub fn class_needs_attention_binding(escaped: bool, recent_incidents: u32) -> bool {
+    class_needs_attention(escaped, recent_incidents)
+}
+
+@export("finding_needs_triage")
+pub fn finding_needs_triage_binding(state: u32, has_category: bool) -> bool {
+    finding_needs_triage(FINDING_STATES[state.to_u64()], has_category)
+}
+
+@export("proposal_needs_attention")
+pub fn proposal_needs_attention_binding(state: u32) -> bool {
+    proposal_needs_attention(PROPOSAL_STATES[state.to_u64()])
+}
+
+@export("lesson_priority")
+pub fn lesson_priority_binding(has_reopened: bool, escaped: bool, attention: bool, open_count: u32) -> u32 {
+    lesson_priority(has_reopened, escaped, attention, open_count)
+}
+
+@export("is_learning_evidence")
+pub fn is_learning_evidence_binding(is_trial: bool, state: u32, has_category: bool) -> bool {
+    is_learning_evidence(is_trial, FINDING_STATES[state.to_u64()], has_category)
+}
+
+@export("scorecard_repeat_after_fix")
+pub fn scorecard_repeat_after_fix_binding(is_trial: bool, incident_after_shipped: bool, target_in_scope: bool,
+                                          is_workflow_fix: bool, has_causal_run: bool, same_workflow: bool,
+                                          run_version: u32, fix_version: u32) -> bool {
+    scorecard_repeat_after_fix(is_trial, incident_after_shipped, target_in_scope,
+                               is_workflow_fix, has_causal_run, same_workflow, run_version, fix_version)
+}
+
+@export("scorecard_workflow_fix_live")
+pub fn scorecard_workflow_fix_live_binding(is_trial: bool, same_workflow: bool, run_started_after_shipped: bool,
+                                           run_version: u32, fix_version: u32) -> bool {
+    scorecard_workflow_fix_live(is_trial, same_workflow, run_started_after_shipped, run_version, fix_version)
+}
+
+@export("scorecard_incident_bucket")
+pub fn scorecard_incident_bucket_binding(has_after_merge: bool, has_review: bool) -> i32 {
+    match scorecard_incident_bucket(has_after_merge, has_review) {
+        .AfterMerge => 0, .BeforeMerge => 1, .Other => 2,
+    }
+}
+
+@export("can_record_retest")
+pub fn can_record_retest_binding(finding_confirmed: bool, has_correction: bool, valid_verdict: bool) -> i32 {
+    match can_record_retest(finding_confirmed, has_correction, valid_verdict) {
+        .Record => 0, .UnconfirmedFinding => 1, .UseEvalJudge => 2, .InvalidVerdict => 3,
+    }
+}
+
+const CI_STATUSES: [CiStatus; 4] = [.Missing, .Pending, .Failed, .Passed]
+const CHECK_RUN_STATUSES: [CheckRunStatus; 2] = [.Completed, .Other]
+const CHECK_CONCLUSIONS: [CheckConclusion; 4] = [.Success, .Neutral, .Skipped, .Other]
+const CONTEXT_STATES: [ContextState; 4] = [.Success, .Pending, .Expected, .Other]
+const MERGEABLE_STATES: [MergeableState; 4] = [.Mergeable, .Conflicting, .Unknown, .Other]
+const WAIT_UNTILS: [WaitUntil; 2] = [.Change, .Checks]
+
+fn check_state_code(state: CheckState) -> i32 {
+    match state {
+        .Pending => 0, .Failed => 1, .Passed => 2, .Skipped => 3,
+    }
+}
+
+@export("check_run_state")
+pub fn check_run_state_binding(status: u32, conclusion: u32) -> i32 {
+    check_state_code(check_run_state(CHECK_RUN_STATUSES[status.to_u64()], CHECK_CONCLUSIONS[conclusion.to_u64()]))
+}
+
+@export("status_context_state")
+pub fn status_context_state_binding(state: u32) -> i32 {
+    check_state_code(status_context_state(CONTEXT_STATES[state.to_u64()]))
+}
+
+@export("aggregate_ci")
+pub fn aggregate_ci_binding(has_pending: bool, has_failed: bool, has_passed: bool, has_next_page: bool) -> i32 {
+    match aggregate_ci(has_pending, has_failed, has_passed, has_next_page) {
+        .Missing => 0, .Pending => 1, .Failed => 2, .Passed => 3,
+    }
+}
+
+@export("pull_mergeable_retry")
+pub fn pull_mergeable_retry_binding(state: u32, mergeable: u32, attempts_left: u32) -> bool {
+    pull_mergeable_retry(PULL_STATES[state.to_u64()], MERGEABLE_STATES[mergeable.to_u64()], attempts_left)
+}
+
+@export("post_trust")
+pub fn post_trust_binding(is_bot: bool, in_allowed_bots: bool, trusted_association: bool) -> bool {
+    post_trust(is_bot, in_allowed_bots, trusted_association)
+}
+
+@export("post_is_mine")
+pub fn post_is_mine_binding(same_account: bool, has_workflow_mark: bool) -> bool {
+    post_is_mine(same_account, has_workflow_mark)
+}
+
+@export("include_review_post")
+pub fn include_review_post_binding(has_body: bool, is_approved: bool, is_changes_requested: bool) -> bool {
+    include_review_post(has_body, is_approved, is_changes_requested)
+}
+
+@export("poll_step_outcome")
+pub fn poll_step_outcome_binding(until: u32, print_changed: bool, pull_state: u32,
+                                 same_head: bool, ci: u32, prior_quiet: u32, timed_out: bool) -> i32 {
+    let res = poll_step(WAIT_UNTILS[until.to_u64()], print_changed, PULL_STATES[pull_state.to_u64()],
+                        same_head, CI_STATUSES[ci.to_u64()], prior_quiet, timed_out)
+    match res.outcome {
+        .Continue => 0, .Done => 1, .Timeout => 2,
+    }
+}
+
+@export("poll_step_quiet")
+pub fn poll_step_quiet_binding(until: u32, print_changed: bool, pull_state: u32,
+                               same_head: bool, ci: u32, prior_quiet: u32, timed_out: bool) -> u32 {
+    let res = poll_step(WAIT_UNTILS[until.to_u64()], print_changed, PULL_STATES[pull_state.to_u64()],
+                        same_head, CI_STATUSES[ci.to_u64()], prior_quiet, timed_out)
+    res.quiet
+}
+
+@export("wait_fault_action")
+pub fn wait_fault_action_binding(faults: u32, timed_out: bool) -> i32 {
+    match wait_fault_action(faults, timed_out) {
+        .Retry => 0, .Abort => 1,
+    }
+}
+
+@export("decide_push")
+pub fn decide_push_binding(same_repo: bool, valid_branch: bool, valid_commit: bool, valid_was: bool,
+                           is_base_branch: bool, remote_matches_commit: bool, remote_matches_was: bool,
+                           has_was: bool, is_ancestor: bool) -> i32 {
+    let facts = PushFacts {
+        same_repo, valid_branch, valid_commit, valid_was, is_base_branch,
+        remote_matches_commit, remote_matches_was, has_was, is_ancestor,
+    }
+    match decide_push(facts) {
+        .Execute => 0, .AlreadyComplete => 1, .DenyWrongRepo => 2, .DenyInvalidBranch => 3,
+        .DenyInvalidCommit => 4, .DenyBaseBranch => 5, .DenyBranchMoved => 6, .DenyHistoryChanged => 7,
+    }
+}
+
+@export("verify_push")
+pub fn verify_push_binding(remote_matches_commit: bool) -> i32 {
+    match verify_push(remote_matches_commit) {
+        .Confirmed => 0, .Unverified => 1,
+    }
+}
+
+@export("decide_open_pull")
+pub fn decide_open_pull_binding(row_count: u32, first_open: bool, marker_matches: bool) -> i32 {
+    match decide_open_pull(row_count, first_open, marker_matches) {
+        .Create => 0, .ReuseExisting => 1, .ConflictForeign => 2,
+    }
+}
+
+@export("decide_ready_pull")
+pub fn decide_ready_pull_binding(pull_state: u32, same_head: bool, ci: u32, is_fork: bool,
+                                 same_author: bool, mergeable: u32, is_draft: bool) -> i32 {
+    let facts = ReadyFacts {
+        pull_state: PULL_STATES[pull_state.to_u64()], same_head, ci: CI_STATUSES[ci.to_u64()],
+        is_fork, same_author, mergeable: MERGEABLE_STATES[mergeable.to_u64()], is_draft,
+    }
+    match decide_ready_pull(facts) {
+        .MarkReady => 0, .AlreadyReady => 1, .DenyNotOpen => 2, .DenyHeadChanged => 3,
+        .DenyChecks => 4, .DenyNotOwner => 5, .DenyConflicting => 6, .DenyMergeUnknown => 7,
+    }
+}
+
+@export("decide_merge_pull")
+pub fn decide_merge_pull_binding(pull_state: u32, same_head: bool, ci: u32, is_fork: bool,
+                                 same_author: bool, mergeable: u32, is_draft: bool,
+                                 same_base: bool, has_merge: bool, clean: bool,
+                                 review_ok: bool, threads_clear: bool, review_needed: bool) -> i32 {
+    let facts = ReadyFacts {
+        pull_state: PULL_STATES[pull_state.to_u64()], same_head, ci: CI_STATUSES[ci.to_u64()],
+        is_fork, same_author, mergeable: MERGEABLE_STATES[mergeable.to_u64()], is_draft,
+    }
+    match decide_merge_pull(facts, same_base, has_merge, clean, review_ok, threads_clear, review_needed) {
+        .Merge => 0, .AlreadyMerged => 1, .Changed => 2, .NotReady => 3, .Blocked => 4, .ReviewNeeded => 5,
+    }
+}
+
+@export("decide_comment")
+pub fn decide_comment_binding(marker_present_by_account: bool) -> i32 {
+    match decide_comment(marker_present_by_account) {
+        .Post => 0, .AlreadyPosted => 1,
+    }
+}
+
+@export("decide_reply")
+pub fn decide_reply_binding(thread_found: bool, same_repo: bool, marker_present: bool,
+                            want_resolve: bool, already_resolved: bool) -> i32 {
+    match decide_reply(thread_found, same_repo, marker_present, want_resolve, already_resolved) {
+        .Noop => 0, .ReplyOnly => 1, .ResolveOnly => 2, .ReplyAndResolve => 3, .DenyOutsideRepo => 4,
+    }
+}
+
+@export("account_boundary")
+pub fn account_boundary_binding(is_work_owner: bool, is_work_account: bool,
+                                has_repo: bool, has_account: bool) -> i32 {
+    match account_boundary(is_work_owner, is_work_account, has_repo, has_account) {
+        .Allow => 0, .DenyWorkBoundary => 1, .DenyMissingConfig => 2,
+    }
+}
+
+const GOVERNANCE_ACTIONS: [GovernanceAction; 8] = [
+    .Limit, .PauseAll, .ResumeAll, .Claim, .Handoff, .ScopeChange, .Pause, .Resume,
+]
+
+@export("effective_pause")
+pub fn effective_pause_binding(project_paused: bool, global_paused: bool, is_exception: bool) -> i32 {
+    match effective_pause(project_paused, global_paused, is_exception) {
+        .None => 0, .Project => 1, .Global => 2,
+    }
+}
+
+@export("decide_governance")
+pub fn decide_governance_binding(action: u32, scope: u32, paused: bool, has_owner: bool, is_owner: bool,
+                                 has_from: bool, from_matches_owner: bool, has_destination: bool,
+                                 has_note: bool, has_except: bool, valid_scope: bool,
+                                 valid_limit: bool, limit_value: u32) -> i32 {
+    let facts = GovernanceFacts {
+        scope: SCOPES[scope.to_u64()], paused, has_owner, is_owner, has_from, from_matches_owner,
+        has_destination, has_note, has_except, valid_scope, valid_limit, limit_value,
+    }
+    match decide_governance(GOVERNANCE_ACTIONS[action.to_u64()], facts) {
+        .SetLimit => 0, .SetGlobalPause => 1, .ClearGlobalPause => 2, .SetOwner => 3,
+        .TransferOwner => 4, .Noop => 5, .SetScope => 6, .SetProjectPause => 7,
+        .ClearProjectPause => 8, .DenyInvalidLimit => 9, .DenyExceptOnlyPauseAll => 10,
+        .DenyOwned => 11, .DenyTakeoverEvidence => 12, .DenyHandoffArgs => 13, .DenyInvalidScope => 14,
+    }
+}
+
+@export("decide_setup_governance")
+pub fn decide_setup_governance_binding(in_home: bool, is_t3_thread: bool, is_reserved_all: bool,
+                                       owns_other_project: bool, existing_project: bool,
+                                       owned_by_other: bool) -> i32 {
+    match decide_setup_governance(in_home, is_t3_thread, is_reserved_all, owns_other_project, existing_project, owned_by_other) {
+        .Allow => 0, .DenyNotHome => 1, .DenyNotThread => 2, .DenyReservedName => 3,
+        .DenyOwnsOther => 4, .DenyOwned => 5,
+    }
+}
+
+@export("snapshot_github_identity")
+pub fn snapshot_github_identity_binding(has_token: bool, login_matches: bool, user_id_matches: bool,
+                                        repo_id_matches: bool, full_name_matches: bool, owner_id_matches: bool,
+                                        is_private: bool, visibility_private: bool, not_archived: bool,
+                                        default_branch_main: bool, can_push: bool) -> i32 {
+    let facts = SnapshotIdentityFacts {
+        has_token, login_matches, user_id_matches, repo_id_matches, full_name_matches,
+        owner_id_matches, is_private, visibility_private, not_archived, default_branch_main, can_push,
+    }
+    match snapshot_github_identity(facts) {
+        .Allow => 0, .MissingToken => 1, .WrongAccount => 2, .WrongRepository => 3,
+    }
+}
+
+@export("snapshot_checkout_ready")
+pub fn snapshot_checkout_ready_binding(is_home_root: bool, on_main: bool, no_conflicts: bool,
+                                       has_sensitive_file: bool, has_external_link: bool,
+                                       has_special_file: bool, has_files: bool) -> i32 {
+    let facts = SnapshotTreeFacts {
+        is_home_root, on_main, no_conflicts, has_sensitive_file, has_external_link, has_special_file, has_files,
+    }
+    match snapshot_checkout_ready(facts) {
+        .Allow => 0, .DenyCheckout => 1, .DenySensitiveFile => 2, .DenyExternalLink => 3,
+        .DenySpecialFile => 4, .DenyEmpty => 5,
+    }
+}
+
+@export("snapshot_run_authorized")
+pub fn snapshot_run_authorized_binding(has_run_env: bool, is_first_step: bool, run_found: bool,
+                                       is_snapshot_workflow: bool, is_running: bool, is_live_run: bool,
+                                       step_open: bool, description_matches: bool, target_is_home: bool,
+                                       is_active_approved_version: bool, request_matches: bool) -> i32 {
+    let facts = SnapshotRunFacts {
+        has_run_env, is_first_step, run_found, is_snapshot_workflow, is_running, is_live_run,
+        step_open, description_matches, target_is_home, is_active_approved_version, request_matches,
+    }
+    match snapshot_run_authorized(facts) {
+        .Allow => 0, .DenyMissingEnv => 1, .DenyUnapprovedRun => 2,
+    }
+}
+
+@export("snapshot_fast_path")
+pub fn snapshot_fast_path_binding(publish: bool, has_saved_state: bool,
+                                  tree_matches_saved: bool, tip_matches_saved_head: bool) -> i32 {
+    match snapshot_fast_path(publish, has_saved_state, tree_matches_saved, tip_matches_saved_head) {
+        .SkipFetchUnchanged => 0, .FetchAndDiff => 1,
+    }
+}
+
+@export("snapshot_base_check")
+pub fn snapshot_base_check_binding(has_saved_state: bool, head_matches_saved: bool,
+                                   head_matches_pending: bool, remote_tree_on_local_main: bool) -> i32 {
+    match snapshot_base_check(has_saved_state, head_matches_saved, head_matches_pending, remote_tree_on_local_main) {
+        .Allow => 0, .DenyDiverged => 1,
+    }
+}
+
+@export("snapshot_publish_action")
+pub fn snapshot_publish_action_binding(publish: bool, has_changes: bool, base_ok: bool) -> i32 {
+    match snapshot_publish_action(publish, has_changes, base_ok) {
+        .PreviewUnchanged => 0, .RecordUnchanged => 1, .DenyDiverged => 2, .PreviewReady => 3, .Publish => 4,
+    }
+}
+
+const MEMORY_PRESSURES: [MemoryPressure; 4] = [.Normal, .Warning, .Critical, .Unknown]
+
+@export("machine_limits_valid")
+pub fn machine_limits_valid_binding(has_all_keys: bool, no_extra_keys: bool, all_positive_ints: bool,
+                                    stop_free_gib: u32, warn_free_gib: u32, max_workers: u32,
+                                    any_symlink: bool) -> i32 {
+    match machine_limits_valid(has_all_keys, no_extra_keys, all_positive_ints,
+                               stop_free_gib, warn_free_gib, max_workers, any_symlink) {
+        .Allow => 0, .DenySymlink => 1, .DenyInvalidValues => 2, .DenyInvalidRange => 3,
+    }
+}
+
+@export("machine_preflight_state")
+pub fn machine_preflight_state_binding(below_stop_disk: bool, below_warn_disk: bool,
+                                       pressure: u32, max_workers: u32) -> i32 {
+    let res = machine_preflight(below_stop_disk, below_warn_disk, MEMORY_PRESSURES[pressure.to_u64()], max_workers)
+    match res.state {
+        .Ready => 0, .Caution => 1, .Stop => 2,
+    }
+}
+
+@export("machine_preflight_workers")
+pub fn machine_preflight_workers_binding(below_stop_disk: bool, below_warn_disk: bool,
+                                         pressure: u32, max_workers: u32) -> u32 {
+    machine_preflight(below_stop_disk, below_warn_disk, MEMORY_PRESSURES[pressure.to_u64()], max_workers).workers
+}
+
+@export("cache_path_eligible")
+pub fn cache_path_eligible_binding(is_relative: bool, canonical_str: bool, is_disposable_kind: bool,
+                                   has_traversal_or_git: bool, inside_tracked_kind: bool) -> bool {
+    cache_path_eligible(is_relative, canonical_str, is_disposable_kind, has_traversal_or_git, inside_tracked_kind)
+}
+
+@export("cache_entry_protection")
+pub fn cache_entry_protection_binding(same_device: bool, same_owner: bool, is_cache_kind: bool,
+                                      is_manifest: bool, is_protected_data: bool, is_dir: bool,
+                                      is_plain_single_link_file: bool, is_nested_repo: bool,
+                                      is_git_tracked: bool, is_git_ignored: bool) -> i32 {
+    let facts = CacheEntryFacts {
+        same_device, same_owner, is_cache_kind, is_manifest, is_protected_data,
+        is_dir, is_plain_single_link_file, is_nested_repo, is_git_tracked, is_git_ignored,
+    }
+    match cache_entry_protection(facts) {
+        .Clean => 0, .OtherOwnerOrVolume => 1, .NestedRepo => 2, .Manifest => 3,
+        .ProtectedData => 4, .LinkOrSpecial => 5, .GitTracked => 6, .NotGitIgnored => 7,
+    }
+}
+
+@export("decide_cache_clean")
+pub fn decide_cache_clean_binding(path_eligible: bool, has_confirm: bool, confirm_matches: bool,
+                                  idle_check_ok: bool, in_use: bool, git_protected_before: bool,
+                                  git_protected_after: bool, tree_protected: bool,
+                                  tree_changed_during_remove: bool) -> i32 {
+    let facts = CacheCleanFacts {
+        path_eligible, has_confirm, confirm_matches, idle_check_ok, in_use,
+        git_protected_before, git_protected_after, tree_protected, tree_changed_during_remove,
+    }
+    match decide_cache_clean(facts) {
+        .Preview => 0, .Remove => 1, .DenyPath => 2, .DenyProtected => 3, .DenyConfirmMismatch => 4,
+        .DenyIdleCheckFailed => 5, .DenyInUse => 6, .DenyProtectedAfterRecheck => 7, .DenyChangedDuringRemove => 8,
+    }
+}

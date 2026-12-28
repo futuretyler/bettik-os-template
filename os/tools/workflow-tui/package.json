@@ -1,0 +1,21 @@
+{
+  "name": "bloodflow-tui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Terminal dashboard for the bloodflow runs of the personal projects.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node ../decision/build.mjs && node --disable-warning=ExperimentalWarning --test --test-concurrency=2 test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "tui": "^0.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,193 @@
+namespace decision
+
+// Launch authorization, idempotent request keys, duplicate prevention and
+// parent-watcher authorization. The host computes hashes, deep payload equality
+// and database lookups, then supplies typed facts here.
+
+@derive(Copy, Eq, Hash)
+pub enum LaunchWorkflow {
+    Manual,
+    PlanDelivery,
+    SplitTask,
+    ReviewTask,
+    VerifyDeploy,
+    PrReview,
+    PrWatch,
+    BuildPr,
+    Other,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RunAccess {
+    Skip,
+    Require(Mode),
+}
+
+// Non-fresh replay trials read saved history only and skip live project access checks.
+// Fresh trials still require read access. Cancellation requires manage access unless
+// the run is a non-fresh trial.
+pub fn launch_access_mode(workflow: LaunchWorkflow, post: bool, trial: bool, fresh: bool, cancel: bool) -> RunAccess {
+    if trial && !fresh { return .Skip }
+    if cancel { return .Require(.Manage) }
+    if trial { return .Require(.Read) }
+    match workflow {
+        .Manual => .Require(.Manual),
+        .PlanDelivery | .SplitTask | .ReviewTask | .VerifyDeploy => .Require(.Read),
+        .PrReview => .Require(if post { .Write } else { .Read }),
+        .PrWatch | .BuildPr | .Other => .Require(.Write),
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ResourceKey {
+    PullRequest,
+    TaskText,
+    FullInput,
+}
+
+// A second watcher or fix for the same pull request conflicts even when instructions differ.
+pub fn resource_key(workflow: LaunchWorkflow, has_pr: bool) -> ResourceKey {
+    if has_pr && (workflow is .PrWatch | .BuildPr) { return .PullRequest }
+    if workflow is .BuildPr { .TaskText } else { .FullInput }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RequestKeyDecision {
+    Create,
+    Reuse,
+    InvalidKey,
+    Conflict,
+}
+
+@derive(Copy, Eq)
+pub struct RequestKeyFacts {
+    has_request: bool = false
+    valid_key: bool = false
+    found: bool = false
+    same_workflow: bool = false
+    same_input: bool = false
+    same_reply_to: bool = false
+}
+
+// A matching request key reuses the original run without creating duplicate work.
+// Any change to workflow, input or reply destination conflicts with the recorded key.
+pub fn decide_request_key(facts: RequestKeyFacts) -> RequestKeyDecision {
+    if !facts.has_request { return .Create }
+    if !facts.valid_key { return .InvalidKey }
+    if !facts.found { return .Create }
+    if facts.same_workflow && facts.same_input && facts.same_reply_to { .Reuse } else { .Conflict }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TaskLaunchDecision {
+    NotApproved,
+    NeedsRetry,
+    AlreadyStarted,
+    StartManual,
+    StartWorkflow,
+}
+
+pub fn decide_task_launch(state: State, kind: Kind) -> TaskLaunchDecision {
+    match state {
+        .Draft => .NotApproved,
+        .Failed => .NeedsRetry,
+        .Working | .Review | .Done => .AlreadyStarted,
+        .Approved => if kind is .Manual { .StartManual } else { .StartWorkflow },
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ParentFacts {
+    has_parent: bool = false
+    parent_found: bool = false
+    same_target: bool = false
+    parent_is_watcher: bool = false
+    parent_running: bool = false
+    step_open: bool = false
+    step_is_fix: bool = false
+    same_payload: bool = false
+    same_pr: bool = false
+}
+
+// Only an active pr-watch run executing its open fix command step may authorize
+// a child build-pr run for the exact recorded payload and pull request.
+pub fn parent_authorized(workflow: LaunchWorkflow, facts: ParentFacts) -> bool {
+    if !facts.has_parent { return true }
+    facts.parent_found
+        && facts.same_target
+        && facts.parent_is_watcher
+        && facts.parent_running
+        && facts.step_open
+        && facts.step_is_fix
+        && facts.same_payload
+        && facts.same_pr
+        && workflow is .BuildPr
+}
+
+@derive(Copy, Eq)
+pub struct LaunchFacts {
+    trial: bool = false
+    active_duplicate: bool = false
+    parent: ParentFacts = ParentFacts {}
+    is_task_request: bool = false
+    task_found: bool = false
+    task_attempt_matches: bool = false
+    task_workflow_matches: bool = false
+    task_payload_matches: bool = false
+    task_start_denied: bool = false
+    project_claimed: bool = false
+    matching_task_found: bool = false
+    matching_task_start_denied: bool = false
+    generated_task_file: bool = false
+    has_open_build_task: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LaunchDecision {
+    AllowTrial,
+    AllowQueued,
+    AllowDirect,
+    AllowDirectChecked,
+    AllowWatcherFix,
+    DenyDuplicate,
+    DenyParentScope,
+    DenyTaskNotFound,
+    DenyTaskConflict,
+    DenyTaskStart,
+    DenyQueueWatch,
+    DenyQueueTask,
+    DenyQueueSplit,
+    DenyQueueTarget,
+}
+
+// Authorize a new workflow run inside the SQLite transaction after project access
+// has already been verified via launch_access_mode + access.
+pub fn launch_authorize(workflow: LaunchWorkflow, facts: LaunchFacts) -> LaunchDecision {
+    if facts.trial { return .AllowTrial }
+    if facts.active_duplicate { return .DenyDuplicate }
+    if !parent_authorized(workflow, facts.parent) { return .DenyParentScope }
+    if facts.is_task_request {
+        if !facts.task_found { return .DenyTaskNotFound }
+        if !facts.task_attempt_matches || !facts.task_workflow_matches || !facts.task_payload_matches {
+            return .DenyTaskConflict
+        }
+        if facts.task_start_denied { return .DenyTaskStart }
+        return .AllowQueued
+    }
+    if workflow is .PrWatch && facts.project_claimed { return .DenyQueueWatch }
+    if workflow != .BuildPr { return .AllowDirect }
+    if facts.matching_task_found {
+        return if facts.matching_task_start_denied { .DenyTaskStart } else { .DenyQueueTask }
+    }
+    if facts.generated_task_file { return .DenyQueueSplit }
+    if !facts.parent.has_parent && (facts.project_claimed || facts.has_open_build_task) {
+        return .DenyQueueTarget
+    }
+    if facts.parent.has_parent { .AllowWatcherFix } else { .AllowDirectChecked }
+}
+
+// Duplicate build tasks are rejected on direct intake or revision, while split-task
+// outputs are allowed to create structured units.
+pub fn allow_build_intake(is_build: bool, from_split: bool, has_duplicate: bool) -> Result {
+    if is_build && !from_split && has_duplicate { .Duplicate } else { .Allow }
+}

@@ -1,0 +1,72 @@
+namespace decision
+
+test "a trial needs a completed or failed run of the same workflow" {
+    assert initial_run(.None, false) == .Set(.Running)
+    for source in [RunStatus.Completed, .Failed] {
+        assert initial_run(.Some(source), true) == .Set(.Running)
+        assert initial_run(.Some(source), false) == .Conflict
+    }
+    for source in [RunStatus.Unknown, .Running, .Waiting, .Stuck] {
+        assert initial_run(.Some(source), true) == .Conflict
+    }
+}
+
+test "only the current question can be answered and terminal runs stay closed" {
+    assert change_run(.Waiting, .Answer, false, true) == .Set(.Running)
+    assert change_run(.Waiting, .Answer, false, false) == .Conflict
+    assert change_run(.Running, .Answer, false, true) == .Conflict
+    assert change_run(.Running, .Claim, true, false) == .Busy
+    assert change_run(.Running, .Cancel, true, false) == .Busy
+    assert change_run(.Stuck, .Claim, false, false) == .Set(.Running)
+    for status in [RunStatus.Completed, .Failed, .Unknown] {
+        assert terminal(status)
+        for event in [RunEvent.Claim, .Answer, .Cancel, .Fault, .Wait, .Completed, .Failed, .Unknown] {
+            assert change_run(status, event, false, true) == .Conflict
+        }
+    }
+}
+
+test "an incompatible input has a different outcome before creation, in a run and in a trial" {
+    assert on_reply(.BadInput, .Prepare, 0, 0, false, false) == .InvalidInput
+    assert on_reply(.BadInput, .Live, 0, 2, true, false) == .Failed
+    assert on_reply(.BadInput, .Trial, 0, 2, true, false) == .Unknown
+    assert on_reply(.Done, .Prepare, 0, 0, false, false) == .Create
+    for reply in [ProgramReply.Step, .Done, .Failed] {
+        assert on_reply(reply, .Live, 1, 2, false, false) == .Drift
+        assert on_reply(reply, .Trial, 2, 2, true, false) == .Drift
+    }
+    assert on_reply(.Step, .Live, 2, 2, true, true) == .Request
+    assert on_reply(.Done, .Live, 2, 2, true, true) == .Drift
+    assert on_reply(.Done, .Live, 2, 2, false, false) == .Completed
+}
+
+test "a trial prefers recorded results and never executes commands or external writes" {
+    for kind in [StepKind.Write, .Sleep, .Ask, .Message, .Agent, .Command] {
+        assert plan_step(kind, StepFacts { trial: true, matched: true }) == .Reuse
+    }
+    let facts = StepFacts { trial: true, fresh: true, restricted: true, read_only: true }
+    assert plan_step(.Command, facts) == .MissingCommand
+    assert plan_step(.Ask, facts) == .MissingAnswer
+    assert plan_step(.Sleep, facts) == .Simulate
+    assert plan_step(.Write, facts) == .Simulate
+    assert plan_step(.Message, facts) == .SimulateMessage
+    assert plan_step(.Agent, facts) == .Launch
+    facts.open = true
+    assert plan_step(.Agent, facts) == .Attach
+    facts.foreign_session = true
+    assert plan_step(.Agent, facts) == .ForeignSession
+    facts.fresh = false
+    assert plan_step(.Agent, facts) == .NeedFresh
+    facts.restricted = false
+    assert plan_step(.Agent, facts) == .Unrestricted
+    facts.read_only = false
+    assert plan_step(.Agent, facts) == .Unsafe
+}
+
+test "force applies only to the interrupted step and a driver can retry it once" {
+    assert after_job(false, false, false, true, false) == .Inspect
+    assert after_job(false, false, true, true, false) == .Retry
+    assert after_job(false, true, false, false, false) == .Retry
+    assert after_job(false, true, true, true, true) == .Exhausted
+    assert after_job(true, false, true, true, true) == .Collect
+}

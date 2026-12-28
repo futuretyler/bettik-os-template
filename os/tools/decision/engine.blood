@@ -1,0 +1,122 @@
+namespace decision
+
+@derive(Copy, Eq, Hash)
+pub enum State { Draft, Approved, Working, Review, Failed, Done }
+
+@derive(Copy, Eq)
+pub enum Action { Approve, Revise, Depend, Block, Unblock, Start, Retry, Finish, Succeed, Fail }
+
+@derive(Copy, Eq)
+pub enum Kind { Manual, Build, Workflow }
+
+@derive(Copy, Eq)
+pub enum Result {
+    Allow, Conflict, NotApproved, Duplicate, Scope, Blocked, Waiting, Paused,
+    Pending, MissingMerge, Changed, Review, Owned, Capacity
+}
+
+@derive(Copy, Eq)
+pub struct Facts {
+    kind: Kind
+    blocked: bool = false
+    waiting: bool = false
+    paused: bool = false
+    restricted: bool = false
+    merged: bool = false
+    has_merge: bool = false
+    same_head: bool = false
+    reviewed: bool = false
+}
+
+// Readiness is project-wide. Ownership and available slots depend on the caller
+// and are checked separately at dispatch and again when recording an agent step.
+fn blocker(state: State, facts: Facts) -> Result {
+    if facts.restricted { return .Scope }
+    if facts.blocked { return .Blocked }
+    if facts.waiting { return .Waiting }
+    if facts.paused { return .Paused }
+    if state is .Review && facts.kind is .Build && !facts.reviewed { return .Review }
+    .Allow
+}
+
+pub fn decide(state: State, action: Action, facts: Facts) -> Result {
+    match action {
+        .Approve | .Block | .Unblock => if state is .Draft | .Approved { .Allow } else { .Conflict },
+        .Revise => if state is .Draft | .Approved | .Failed { .Allow } else { .Conflict },
+        .Depend => if state is .Draft { .Allow } else { .Conflict },
+        .Start => {
+            if state is .Draft { return .NotApproved }
+            if state != .Approved { return .Duplicate }
+            blocker(state, facts)
+        },
+        .Retry => if state is .Failed { .Allow } else { .Conflict },
+        .Succeed | .Fail => if state is .Working && facts.kind != .Manual { .Allow } else { .Conflict },
+        .Finish => {
+            let required: State = if facts.kind is .Manual { .Working } else { .Review }
+            if state != required { return .Conflict }
+            if facts.kind is .Build {
+                if !facts.merged { return .Pending }
+                if !facts.has_merge { return .MissingMerge }
+                if !facts.same_head { return .Changed }
+                if !facts.reviewed { return .Review }
+            }
+            .Allow
+        },
+    }
+}
+
+/// Only applied after decide allowed the action.
+pub fn advance(state: State, action: Action) -> State {
+    match action {
+        .Approve | .Retry => .Approved,
+        .Revise => .Draft,
+        .Depend | .Block | .Unblock => state,
+        .Start => .Working,
+        .Succeed => .Review,
+        .Fail => .Failed,
+        .Finish => .Done,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+enum Scope { Manual, Read, All }
+
+@derive(Copy, Eq)
+enum Mode { Manual, Read, Write, Manage }
+
+fn access(scope: Scope, mode: Mode, owned: bool, paused: bool) -> Result {
+    if owned { return .Owned }
+    // The owner must still be able to lift a pause.
+    if mode is .Manage { return .Allow }
+    if paused { return .Paused }
+    if mode is .Manual || scope is .All || (scope is .Read && mode is .Read) { .Allow } else { .Scope }
+}
+
+fn available(active: u32, maximum: u32) -> u32 {
+    if active < maximum { maximum - active } else { 0 }
+}
+
+fn admit(read_only: bool, builder: bool, active: u32, maximum: u32) -> Result {
+    if !read_only && !builder { return .Scope }
+    if available(active, maximum) == 0 { .Capacity } else { .Allow }
+}
+
+// A job can outlive the driver that launched it. The worker publishes its
+// result before the driver copies it into the run history.
+@derive(Copy)
+struct Job {
+    finished: bool = false
+    driver: bool = false
+    worker: bool = false
+    starting: bool = false
+}
+
+@derive(Copy, Eq)
+enum Recovery { Wait, Collect, Retry, Inspect }
+
+// Only Wait occupies an agent slot. A retry needs a new admission.
+fn recover(job: Job, read_only: bool, force: bool) -> Recovery {
+    if job.finished { return .Collect }
+    if job.driver || job.worker || job.starting { return .Wait }
+    if read_only || force { .Retry } else { .Inspect }
+}

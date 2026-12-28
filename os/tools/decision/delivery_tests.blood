@@ -1,0 +1,44 @@
+namespace decision
+
+test "a saved message attaches even if the client was removed" {
+    assert plan_step(.Message, StepFacts {}) == .Deliver
+    assert plan_step(.Message, StepFacts { trial: true }) == .SimulateMessage
+    assert plan_message(false, true, false) == .NoAddress
+    assert plan_message(true, false, false) == .NoClient
+    assert plan_message(true, true, false) == .Launch
+    for client in [false, true] {
+        assert plan_message(true, client, true) == .Attach
+    }
+}
+
+test "a thread must be readable and free of questions at send time" {
+    for retry in [false, true] {
+        assert check_thread(false, false, retry, 0) == .Unavailable
+        assert check_thread(true, false, retry, 60) == .Send
+        assert check_thread(true, true, retry, 60) == .Blocked
+    }
+    assert check_thread(true, true, false, 59) == .Wait
+    assert check_thread(true, true, true, 0) == .Blocked
+}
+
+test "only a failed message to a live run's caller accepts a retry" {
+    for saved in [Delivery.Missed, .Uncertain, .Sent] {
+        assert delivery_status(true, true, true, false, .Some(saved), Job {}, 0) == .Ineligible
+        assert delivery_status(false, false, true, false, .Some(saved), Job {}, 0) == .Ineligible
+        assert delivery_status(false, true, false, false, .Some(saved), Job {}, 0) == .Ineligible
+        assert delivery_status(false, true, true, true, .Some(saved), Job {}, 0) == saved
+    }
+    assert delivery_status(false, true, true, true, .None, Job {}, 0) == .Uncertain
+    assert delivery_status(false, true, true, false, .None, Job {}, 0) == .Missed
+    assert delivery_result(true, 0, true) == .Uncertain
+    assert delivery_result(false, 0, false) == .Uncertain
+    assert sending_status(Job { finished: true, driver: true }, 0) == .Sending
+    assert redeliver(.Ineligible, false, true, true) == .Absent
+    assert redeliver(.Missed, false, false, false) == .MissingClient
+    assert redeliver(.Uncertain, true, false, false) == .Confirm
+    assert redeliver(.Sent, true, true, false) == .Invalid
+    assert receipt_for(.Confirm) == .Some(.Sent)
+    assert receipt_for(.Send) == .Some(.Sending)
+    assert receipt_for(.Check) == .None
+    assert receipt_for(.Busy) == .None
+}

@@ -1,0 +1,152 @@
+namespace decision
+
+// Two callers can see the same free slot. Only Record reserves it, in the
+// transaction that rechecks permissions and counts other active agent steps.
+@derive(Copy, Eq, Hash)
+enum Caller { A, B }
+
+@derive(Copy, Eq, Hash)
+enum Step { Idle, Pending(Caller), Running(Caller) }
+
+const PLAN: u64 = 0
+const BUILD: u64 = 1
+
+@derive(Copy, Eq, Hash)
+struct Project {
+    owner: Option<Caller> = .None
+    paused: bool = false
+    read_only: bool = false
+    limit: u32 = 1
+    steps: [Step; 2] = [.Idle, .Idle]
+}
+
+fn Project.active(s: Project) -> u32 {
+    let count = 0u32
+    for step in s.steps {
+        if step is .Running { count += 1 }
+    }
+    count
+}
+
+fn Project.permission(s: Project, caller: Caller, mode: Mode) -> Result {
+    let owned = s.owner != .None && s.owner != .Some(caller)
+    access(if s.read_only { .Read } else { .All }, mode, owned, s.paused)
+}
+
+fn mode_for(i: u64) -> Mode { if i == PLAN { .Read } else { .Write } }
+
+fn Project.record(s: Project, i: u64, caller: Caller) -> Step {
+    if s.permission(caller, mode_for(i)) != .Allow { return .Idle }
+    if admit(i == PLAN, i == BUILD, s.active(), s.limit) != .Allow { return .Idle }
+    .Running(caller)
+}
+
+@derive(Copy)
+enum Move { Select(u64, Caller), Record(u64, Caller), Release(u64), Handoff(Caller), Pause, Restrict, Resize }
+
+struct Contention {}
+
+impl verify.Model<Project, Move> for Contention {
+    fn init(_m: Self, mut out: Vec<Project>) {
+        // Callers compete freely in one project. In the other, B can only
+        // become owner through a handoff from A.
+        out.push(Project {})
+        out.push(Project { owner: .Some(.A) })
+    }
+
+    fn actions(_m: Self, s: Project, mut out: Vec<Move>) {
+        if s.owner is .Some(owner) {
+            if s.permission(owner, .Manage) == .Allow {
+                out.push(.Handoff(if owner == .A { .B } else { .A }))
+            }
+        }
+        out.push(.Pause)
+        out.push(.Restrict)
+        out.push(.Resize)
+        for i in [PLAN, BUILD] {
+            match s.steps[i] {
+                .Idle => {
+                    if available(s.active(), s.limit) == 0 { continue }
+                    for caller in [Caller.A, .B] {
+                        if s.permission(caller, mode_for(i)) == .Allow {
+                            out.push(.Select(i, caller))
+                        }
+                    }
+                },
+                .Pending(caller) => out.push(.Record(i, caller)),
+                .Running(_) => out.push(.Release(i)),
+            }
+        }
+    }
+
+    fn step(_m: Self, s: Project, e: Move) -> Option<Project> {
+        let next = s
+        match e {
+            .Select(i, caller) => next.steps[i] = .Pending(caller),
+            .Record(i, caller) => next.steps[i] = s.record(i, caller),
+            .Release(i) => next.steps[i] = .Idle,
+            .Handoff(caller) => next.owner = .Some(caller),
+            .Pause => next.paused = !s.paused,
+            .Restrict => next.read_only = !s.read_only,
+            .Resize => next.limit = if s.limit == 1 { 2 } else { 1 },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Project, mut broken: Vec<verify.FailureId>) {
+        for caller in [Caller.A, .B] {
+            let manages = s.owner == .None || s.owner == .Some(caller)
+            if (s.permission(caller, .Manage) == .Allow) != manages {
+                broken.push(verify.FailureId.invariant("manage", .Custom("wrong_owner")))
+            }
+        }
+        // Running steps can outlive a handoff or limit reduction. Check the
+        // admission decision in the state immediately before each Record.
+        if s.active() >= s.limit && available(s.active(), s.limit) != 0 {
+            broken.push(verify.FailureId.invariant("select", .Custom("phantom_slot")))
+        }
+        for i in [PLAN, BUILD] {
+            if s.steps[i] is .Pending(caller) {
+                let starts = s.record(i, caller) == .Running(caller)
+                let other = if i == PLAN { BUILD } else { PLAN }
+                if s.owner != .None && s.owner != .Some(caller) {
+                    if starts { broken.push(verify.FailureId.invariant("record", .Custom("stale_owner"))) }
+                } else if s.paused || (s.read_only && i == BUILD) {
+                    if starts { broken.push(verify.FailureId.invariant("record", .Custom("restricted_start"))) }
+                } else if s.limit == 1 && s.steps[other] is .Running {
+                    if starts { broken.push(verify.FailureId.invariant("record", .Custom("over_capacity"))) }
+                } else if !starts {
+                    broken.push(verify.FailureId.invariant("record", .Custom("unavailable_free_slot")))
+                }
+            }
+        }
+    }
+}
+
+test "competing agent steps recheck ownership, permissions and capacity at admission" {
+    let graph = verify.spec<Contention, Project, Move>(Contention {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let competing = false
+    let full = false
+    let stale = false
+    let concurrent = false
+    let lowered = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.limit == 1 && s.owner == .None && !s.paused && !s.read_only {
+                if s.steps == [.Pending(.A), .Pending(.B)] { competing = true }
+                if s.steps == [.Running(.A), .Pending(.B)] { full = true }
+            }
+            if s.owner == .Some(.B) && s.limit == 2 && !s.paused && !s.read_only {
+                if s.steps == [.Running(.A), .Pending(.A)] { stale = true }
+                if s.steps == [.Running(.A), .Running(.B)] { concurrent = true }
+            }
+            if s.active() == 2 && s.limit == 1 { lowered = true }
+        }
+    }
+    assert competing
+    assert full
+    assert stale
+    assert concurrent
+    assert lowered
+}

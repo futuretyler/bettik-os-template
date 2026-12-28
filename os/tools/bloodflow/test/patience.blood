@@ -1,0 +1,15 @@
+/// Runs a slow command, sleeps, and asks a person.
+namespace workflow
+
+@derive(std.Json)
+pub struct Input { folder: str, seconds: str, rest: u64 = 1 }
+
+@derive(std.Json)
+pub struct Output { said: str, answer: str }
+
+pub fn run(input: Input, mut f: flow.Flow) -> Output fails { flow.Stop } {
+    let slow = f.command(flow.Command { name: "slow", program: "/bin/sh", args: ["-c", "echo start >> starts.txt; sleep ${input.seconds}; echo slept"], directory: input.folder.clone() })?
+    f.sleep("rest", input.rest)?
+    let answer = f.ask("confirm", "Is that all?")?
+    Output { said: slow.stdout.trim(), answer }
+}

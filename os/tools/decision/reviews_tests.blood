@@ -1,0 +1,153 @@
+namespace decision
+
+test "original builds certify only their own completed commit and corrective builds certify none" {
+    let original = BuildEvidence { status: .Some(.Completed), corrective: false, same_commit: true }
+    assert initial_review_state(true, original) == .ValidBuild
+    assert initial_review_state(true, original).valid()
+    assert initial_review_state(false, original) == .MissingCommit
+    assert !initial_review_state(false, original).valid()
+
+    // Replacement commit differs from the original build output.
+    let moved = BuildEvidence { status: .Some(.Completed), corrective: false, same_commit: false }
+    assert initial_review_state(true, moved) == .MissingReview
+    assert !initial_review_state(true, moved).valid()
+
+    // Corrective build (--pr N) does not review its own commit.
+    let corrective = BuildEvidence { status: .Some(.Completed), corrective: true, same_commit: true }
+    assert initial_review_state(true, corrective) == .MissingReview
+    assert !initial_review_state(true, corrective).valid()
+
+    // Non-completed builds never certify a commit.
+    for status in [RunStatus.Running, .Waiting, .Stuck, .Failed, .Unknown] {
+        let incomplete = BuildEvidence { status: .Some(status), corrective: false, same_commit: true }
+        assert initial_review_state(true, incomplete) == .MissingReview
+    }
+    assert initial_review_state(true, BuildEvidence {}) == .MissingReview
+}
+
+test "subsequent reviews override original builds and an approval cannot authorize a different commit" {
+    let original = BuildEvidence { status: .Some(.Completed), corrective: false, same_commit: true }
+    let corrective = BuildEvidence { status: .Some(.Completed), corrective: true, same_commit: true }
+
+    // A rejected or incomplete review on the same commit invalidates the original build.
+    for bad in [Verdict.RequestChanges, .Incomplete, .Absent, .Verified, .Other] {
+        let rejected = ReviewEvidence { status: .Some(.Completed), verdict: bad, same_commit: true }
+        assert review_validity(true, original, rejected) == .RejectedReview
+        assert !review_validity(true, original, rejected).valid()
+    }
+
+    // A newer approval after a rejection restores validity for that commit.
+    let s1 = apply_review(initial_review_state(true, original), ReviewEvidence {
+        status: .Some(.Completed), verdict: .RequestChanges, same_commit: true,
+    })
+    assert s1 == .RejectedReview
+    let s2 = apply_review(s1, ReviewEvidence {
+        status: .Some(.Completed), verdict: .Approve, same_commit: true,
+    })
+    assert s2 == .ValidReview
+    assert s2.valid()
+
+    // A newer rejection after an approval revokes validity.
+    let s3 = apply_review(s2, ReviewEvidence {
+        status: .Some(.Completed), verdict: .RequestChanges, same_commit: true,
+    })
+    assert s3 == .RejectedReview
+    assert !s3.valid()
+
+    // An approval for a different commit never authorizes this commit.
+    let other_commit = ReviewEvidence { status: .Some(.Completed), verdict: .Approve, same_commit: false }
+    assert review_validity(true, corrective, other_commit) == .DifferentCommit
+    assert !review_validity(true, corrective, other_commit).valid()
+
+    // Non-completed pr-review runs carry no verdict and neither approve nor revoke.
+    for status in [RunStatus.Running, .Waiting, .Stuck, .Failed, .Unknown] {
+        let incomplete = ReviewEvidence { status: .Some(status), verdict: .Approve, same_commit: true }
+        assert review_validity(true, corrective, incomplete) == .MissingReview
+        assert review_validity(true, original, incomplete) == .ValidBuild
+    }
+}
+
+test "stale reviews never override newer evidence regardless of observation order" {
+    let original = BuildEvidence { status: .Some(.Completed), corrective: false, same_commit: true }
+    let corrective = BuildEvidence { status: .Some(.Completed), corrective: true, same_commit: true }
+    let stale_approve = ReviewEvidence { status: .Some(.Completed), verdict: .Approve, same_commit: true, stale: true }
+    let fresh_reject = ReviewEvidence { status: .Some(.Completed), verdict: .RequestChanges, same_commit: true, stale: false }
+    let stale_reject = ReviewEvidence { status: .Some(.Completed), verdict: .RequestChanges, same_commit: true, stale: true }
+    let fresh_approve = ReviewEvidence { status: .Some(.Completed), verdict: .Approve, same_commit: true, stale: false }
+
+    // Single-shot stale approval fails closed even when an original build matched.
+    assert review_validity(true, original, stale_approve) == .StaleApproval
+    assert !review_validity(true, original, stale_approve).valid()
+    assert review_validity(true, corrective, stale_approve) == .StaleApproval
+
+    // Newer rejection followed by late-arriving stale approval stays rejected.
+    let after_reject = apply_review(initial_review_state(true, corrective), fresh_reject)
+    assert apply_review(after_reject, stale_approve) == .RejectedReview
+
+    // Stale approval followed by newer rejection ends rejected.
+    let after_stale = apply_review(initial_review_state(true, corrective), stale_approve)
+    assert apply_review(after_stale, fresh_reject) == .RejectedReview
+
+    // Newer approval followed by late-arriving stale rejection stays valid.
+    let after_approve = apply_review(initial_review_state(true, corrective), fresh_approve)
+    assert apply_review(after_approve, stale_reject) == .ValidReview
+
+    // Stale rejection followed by newer approval ends valid.
+    let after_stale_reject = apply_review(initial_review_state(true, corrective), stale_reject)
+    assert apply_review(after_stale_reject, fresh_approve) == .ValidReview
+}
+
+test "head updates require an accepted PR build or review and refuse stale evidence" {
+    assert head_update(.BuildPr, .Completed, Outcome {}, true, true, false) == .Update
+    assert head_update(.PrReview, .Completed, Outcome { verdict: .Approve }, true, true, false) == .Update
+
+    // Stale approvals or builds never move tracked heads backward.
+    assert head_update(.PrReview, .Completed, Outcome { verdict: .Approve }, true, true, true) == .KeepStale
+    assert head_update(.BuildPr, .Completed, Outcome {}, true, true, true) == .KeepStale
+
+    // Non-accepted, non-PR, missing-head or unrelated workflows never update build heads.
+    assert head_update(.PrReview, .Completed, Outcome { verdict: .RequestChanges }, true, true, false) == .Ignore
+    assert head_update(.PrReview, .Completed, Outcome { verdict: .Incomplete }, true, true, false) == .Ignore
+    assert head_update(.BuildPr, .Failed, Outcome {}, true, true, false) == .Ignore
+    assert head_update(.BuildPr, .Completed, Outcome {}, false, true, false) == .Ignore
+    assert head_update(.BuildPr, .Completed, Outcome {}, true, false, false) == .Ignore
+    assert head_update(.PrWatch, .Completed, Outcome { state: .Merged }, true, true, false) == .Ignore
+    assert head_update(.VerifyDeploy, .Completed, Outcome { verdict: .Verified }, true, true, false) == .Ignore
+    assert head_update(.ReviewTask, .Completed, Outcome { status: .Pass }, true, true, false) == .Ignore
+    assert head_update(.Other, .Completed, Outcome {}, true, true, false) == .Ignore
+}
+
+test "watcher review requirement and build completion agree on head match and review validity" {
+    // Only build tasks in Review require a review on the live PR head.
+    for state in [State.Draft, .Approved, .Working, .Failed, .Done] {
+        assert !task_needs_review(state, .Build, false, .MissingReview)
+    }
+    assert !task_needs_review(.Review, .Workflow, false, .MissingReview)
+    assert !task_needs_review(.Review, .Manual, false, .MissingReview)
+
+    assert !task_needs_review(.Review, .Build, true, .ValidBuild)
+    assert !task_needs_review(.Review, .Build, true, .ValidReview)
+    assert task_needs_review(.Review, .Build, false, .ValidBuild)
+    assert task_needs_review(.Review, .Build, false, .ValidReview)
+    for invalid in [ReviewState.MissingCommit, .MissingReview, .RejectedReview, .StaleApproval, .DifferentCommit] {
+        assert task_needs_review(.Review, .Build, true, invalid)
+    }
+
+    let full_merge = MergeEvidence {
+        has_pr: true, same_pr: true, pull_state: .Merged, has_merge_commit: true,
+        has_task_head: true, has_pull_head: true, same_head: true,
+    }
+    assert finish_build(.Review, full_merge, .ValidBuild) == .Allow
+    assert finish_build(.Review, full_merge, .ValidReview) == .Allow
+    assert finish_build(.Working, full_merge, .ValidReview) == .Conflict
+    assert finish_build(.Review, MergeEvidence { pull_state: .Open, ..full_merge }, .ValidReview) == .Pending
+    assert finish_build(.Review, MergeEvidence { same_pr: false, ..full_merge }, .ValidReview) == .Pending
+    assert finish_build(.Review, MergeEvidence { has_pr: false, ..full_merge }, .ValidReview) == .Pending
+    assert finish_build(.Review, MergeEvidence { has_merge_commit: false, ..full_merge }, .ValidReview) == .MissingMerge
+    assert finish_build(.Review, MergeEvidence { same_head: false, ..full_merge }, .ValidReview) == .Changed
+    assert finish_build(.Review, MergeEvidence { has_task_head: false, ..full_merge }, .ValidReview) == .Changed
+    assert finish_build(.Review, MergeEvidence { has_pull_head: false, ..full_merge }, .ValidReview) == .Changed
+    for invalid in [ReviewState.MissingCommit, .MissingReview, .RejectedReview, .StaleApproval, .DifferentCommit] {
+        assert finish_build(.Review, full_merge, invalid) == .Review
+    }
+}

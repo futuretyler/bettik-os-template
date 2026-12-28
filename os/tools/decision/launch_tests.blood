@@ -1,0 +1,114 @@
+namespace decision
+
+test "workflow access mode covers live runs, post reviews, trials and cancellations" {
+    assert launch_access_mode(.Manual, false, false, false, false) == .Require(.Manual)
+    for wf in [LaunchWorkflow.PlanDelivery, .SplitTask, .ReviewTask, .VerifyDeploy] {
+        assert launch_access_mode(wf, true, false, false, false) == .Require(.Read)
+    }
+    assert launch_access_mode(.PrReview, false, false, false, false) == .Require(.Read)
+    assert launch_access_mode(.PrReview, true, false, false, false) == .Require(.Write)
+    for wf in [LaunchWorkflow.PrWatch, .BuildPr, .Other] {
+        assert launch_access_mode(wf, false, false, false, false) == .Require(.Write)
+    }
+    // Non-fresh trials skip live project checks even on cancel; fresh trials require read or manage.
+    assert launch_access_mode(.BuildPr, false, true, false, false) == .Skip
+    assert launch_access_mode(.BuildPr, false, true, false, true) == .Skip
+    assert launch_access_mode(.BuildPr, false, true, true, false) == .Require(.Read)
+    assert launch_access_mode(.BuildPr, false, true, true, true) == .Require(.Manage)
+    assert launch_access_mode(.PlanDelivery, false, false, false, true) == .Require(.Manage)
+}
+
+test "resource keys deduplicate watches and fixes by pull request and new builds by task text" {
+    assert resource_key(.PrWatch, true) == .PullRequest
+    assert resource_key(.BuildPr, true) == .PullRequest
+    assert resource_key(.BuildPr, false) == .TaskText
+    assert resource_key(.PrWatch, false) == .FullInput
+    assert resource_key(.PlanDelivery, true) == .FullInput
+    assert resource_key(.PrReview, true) == .FullInput
+}
+
+test "request keys reuse identical requests and reject malformed or changed requests" {
+    assert decide_request_key(RequestKeyFacts {}) == .Create
+    assert decide_request_key(RequestKeyFacts { has_request: true, valid_key: false }) == .InvalidKey
+    assert decide_request_key(RequestKeyFacts { has_request: true, valid_key: true, found: false }) == .Create
+    assert decide_request_key(RequestKeyFacts {
+        has_request: true, valid_key: true, found: true,
+        same_workflow: true, same_input: true, same_reply_to: true,
+    }) == .Reuse
+    assert decide_request_key(RequestKeyFacts {
+        has_request: true, valid_key: true, found: true,
+        same_workflow: false, same_input: true, same_reply_to: true,
+    }) == .Conflict
+    assert decide_request_key(RequestKeyFacts {
+        has_request: true, valid_key: true, found: true,
+        same_workflow: true, same_input: false, same_reply_to: true,
+    }) == .Conflict
+    assert decide_request_key(RequestKeyFacts {
+        has_request: true, valid_key: true, found: true,
+        same_workflow: true, same_input: true, same_reply_to: false,
+    }) == .Conflict
+}
+
+test "task launch decisions protect drafts, failed runs and already-started work" {
+    assert decide_task_launch(.Draft, .Build) == .NotApproved
+    assert decide_task_launch(.Failed, .Workflow) == .NeedsRetry
+    assert decide_task_launch(.Working, .Build) == .AlreadyStarted
+    assert decide_task_launch(.Review, .Build) == .AlreadyStarted
+    assert decide_task_launch(.Done, .Manual) == .AlreadyStarted
+    assert decide_task_launch(.Approved, .Manual) == .StartManual
+    assert decide_task_launch(.Approved, .Build) == .StartWorkflow
+    assert decide_task_launch(.Approved, .Workflow) == .StartWorkflow
+}
+
+test "parent authorization requires every watcher fix invariant" {
+    let valid = ParentFacts {
+        has_parent: true, parent_found: true, same_target: true, parent_is_watcher: true,
+        parent_running: true, step_open: true, step_is_fix: true, same_payload: true, same_pr: true,
+    }
+    assert parent_authorized(.BuildPr, valid)
+    assert !parent_authorized(.PrWatch, valid)
+    assert !parent_authorized(.PlanDelivery, valid)
+    assert !parent_authorized(.BuildPr, ParentFacts { parent_found: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { same_target: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { parent_is_watcher: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { parent_running: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { step_open: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { step_is_fix: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { same_payload: false, ..valid })
+    assert !parent_authorized(.BuildPr, ParentFacts { same_pr: false, ..valid })
+}
+
+test "launch authorization enforces duplicate, queue, generated file and watcher boundaries" {
+    let valid_parent = ParentFacts {
+        has_parent: true, parent_found: true, same_target: true, parent_is_watcher: true,
+        parent_running: true, step_open: true, step_is_fix: true, same_payload: true, same_pr: true,
+    }
+    assert launch_authorize(.BuildPr, LaunchFacts { trial: true, active_duplicate: true }) == .AllowTrial
+    assert launch_authorize(.BuildPr, LaunchFacts { active_duplicate: true }) == .DenyDuplicate
+    assert launch_authorize(.BuildPr, LaunchFacts { parent: ParentFacts { has_parent: true } }) == .DenyParentScope
+    assert launch_authorize(.BuildPr, LaunchFacts { is_task_request: true, task_found: false }) == .DenyTaskNotFound
+    assert launch_authorize(.BuildPr, LaunchFacts {
+        is_task_request: true, task_found: true, task_attempt_matches: false,
+        task_workflow_matches: true, task_payload_matches: true,
+    }) == .DenyTaskConflict
+    assert launch_authorize(.BuildPr, LaunchFacts {
+        is_task_request: true, task_found: true, task_attempt_matches: true,
+        task_workflow_matches: true, task_payload_matches: true, task_start_denied: true,
+    }) == .DenyTaskStart
+    assert launch_authorize(.BuildPr, LaunchFacts {
+        is_task_request: true, task_found: true, task_attempt_matches: true,
+        task_workflow_matches: true, task_payload_matches: true,
+    }) == .AllowQueued
+    assert launch_authorize(.PrWatch, LaunchFacts { project_claimed: true }) == .DenyQueueWatch
+    assert launch_authorize(.PlanDelivery, LaunchFacts { project_claimed: true }) == .AllowDirect
+    assert launch_authorize(.BuildPr, LaunchFacts { matching_task_found: true, matching_task_start_denied: true }) == .DenyTaskStart
+    assert launch_authorize(.BuildPr, LaunchFacts { matching_task_found: true, matching_task_start_denied: false }) == .DenyQueueTask
+    assert launch_authorize(.BuildPr, LaunchFacts { generated_task_file: true }) == .DenyQueueSplit
+    assert launch_authorize(.BuildPr, LaunchFacts { project_claimed: true }) == .DenyQueueTarget
+    assert launch_authorize(.BuildPr, LaunchFacts { has_open_build_task: true }) == .DenyQueueTarget
+    assert launch_authorize(.BuildPr, LaunchFacts { parent: valid_parent, project_claimed: true, has_open_build_task: true }) == .AllowWatcherFix
+    assert launch_authorize(.BuildPr, LaunchFacts {}) == .AllowDirectChecked
+    assert allow_build_intake(true, false, true) == .Duplicate
+    assert allow_build_intake(true, true, true) == .Allow
+    assert allow_build_intake(false, false, true) == .Allow
+}

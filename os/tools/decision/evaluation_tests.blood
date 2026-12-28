@@ -1,0 +1,71 @@
+namespace decision
+
+test "a new assertion can expose a regression but cannot erase a rejection" {
+    assert score_trial(.None, false, .Pass, .Pass) == .Missing
+    for status in [RunStatus.Running, .Waiting, .Stuck, .Failed, .Unknown] {
+        assert score_trial(.Some(status), true, .Pass, .Pass) == .Incomplete
+    }
+    assert score_trial(.Some(.Completed), false, .Absent, .Absent) == .Unjudged
+    assert score_trial(.Some(.Completed), false, .Absent, .Pass) == .ReviewPass
+    assert score_trial(.Some(.Completed), false, .Pass, .Fail) == .ReviewFail
+    assert score_trial(.Some(.Completed), false, .Fail, .Pass) == .AutomaticFail
+    assert score_trial(.Some(.Completed), false, .Pass, .Absent) == .AutomaticPass
+    assert score_trial(.Some(.Completed), true, .Absent, .Absent) == .Unchanged
+}
+
+test "only controls can pass unchanged and every linked or protected case needs proof" {
+    assert replay_action(false, true, 0, 0) == .Control
+    assert replay_action(true, false, 0, 0) == .Blocked
+    for linked in [true, false] {
+        assert replay_action(linked, true, 2, 2) == .Blocked
+        assert replay_action(linked, false, 2, 1) == .Blocked
+        assert replay_action(linked, false, 2, 2) == .Passed
+    }
+}
+
+test "only one manual judgment on the latest changed trial can count" {
+    assert judge_trial(.None, true, false, .Open) == .Incomplete
+    assert judge_trial(.Some(.Failed), true, false, .Open) == .Incomplete
+    assert judge_trial(.Some(.Completed), false, false, .Open) == .Stale
+    assert judge_trial(.Some(.Completed), true, true, .Open) == .Unchanged
+    assert judge_trial(.Some(.Completed), true, false, .Missing) == .SelectCase
+    assert judge_trial(.Some(.Completed), true, false, .Automatic) == .Automatic
+    assert judge_trial(.Some(.Completed), true, false, .Reviewed) == .AlreadyJudged
+    assert judge_trial(.Some(.Completed), true, false, .Open) == .Record
+}
+
+test "approval keeps replay success separate from category coverage and prior approvals" {
+    assert !replay_ready(Candidate {})
+    assert approval_for(Candidate {}) == .NoCases
+    assert approval_for(Candidate { unclassified: true, superseded: true, uncovered: true }) == .Classify
+    assert approval_for(Candidate { superseded: true, uncovered: true }) == .Superseded
+    let c = Candidate { required: 2, passed: 2, uncovered: true }
+    assert replay_ready(c)
+    assert approval_for(c) == .MissingProposal
+    c.uncovered = false
+    assert approval_for(c) == .Eligible
+    c.passed = 1
+    assert !replay_ready(c)
+    assert approval_for(c) == .ReplayRequired
+    c.previous = true
+    c.superseded = true
+    assert approval_for(c) == .Rollback
+}
+
+test "an expectation must distinguish the original mistake and explain a replacement" {
+    assert expectation_action(true, false, false) == .AlreadyPasses
+    assert expectation_action(false, false, false) == .Create
+    assert expectation_action(false, true, false) == .NeedReason
+    assert expectation_action(false, false, true) == .NoRule
+    assert expectation_action(false, true, true) == .Replace
+}
+
+test "only linked or protected corrections bring in the recent controls" {
+    assert !include_case(false, false)
+    assert include_case(true, false)
+    assert include_case(false, true)
+    assert include_case(true, true)
+    assert control_limit(0) == 0
+    assert control_limit(1) == 5
+    assert control_limit(25) == 5
+}

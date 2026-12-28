@@ -1,0 +1,283 @@
+namespace decision
+
+// Bounded state-space model checking for multi-project governance:
+// 2 projects (P0, P1), 2 competing actors (A, B), global pause + exception,
+// individual project pauses, scope changes (Manual/Read/All), ownership handoff
+// & takeover, capacity limits and running workflow steps.
+
+@derive(Copy, Eq, Hash)
+enum ProjId { P0, P1 }
+
+@derive(Copy, Eq, Hash)
+struct ProjState {
+    owner: Option<Caller> = .None
+    paused: bool = false
+    scope: Scope = .All
+    // Active workflow step running in this project (can finish across governance changes)
+    running_step: Option<Caller> = .None
+}
+
+@derive(Copy, Eq, Hash)
+struct GovWorld {
+    p0: ProjState = ProjState {}
+    p1: ProjState = ProjState {}
+    global_pause: bool = false
+    global_exception: Option<ProjId> = .None
+    limit: u32 = 1
+    // Violation flags
+    violated_auth: bool = false
+    violated_prev_owner_work: bool = false
+    violated_exception_leak: bool = false
+    violated_resume_global_cleared_proj: bool = false
+    violated_owner_locked_out: bool = false
+    violated_subsequent_step: bool = false
+}
+
+fn GovWorld.get(s: GovWorld, id: ProjId) -> ProjState {
+    match id { .P0 => s.p0, .P1 => s.p1 }
+}
+
+fn GovWorld.active_steps(s: GovWorld) -> u32 {
+    let n = 0u32
+    if s.p0.running_step != .None { n += 1 }
+    if s.p1.running_step != .None { n += 1 }
+    n
+}
+
+fn GovWorld.is_paused(s: GovWorld, id: ProjId) -> bool {
+    let p = s.get(id)
+    effective_pause(p.paused, s.global_pause, s.global_exception == .Some(id)) != .None
+}
+
+@derive(Copy)
+enum GovMove {
+    Claim(ProjId, Caller),
+    Takeover(ProjId, Caller, bool), // matches_owner
+    Handoff(ProjId, Caller),        // caller attempts handoff to other actor
+    PauseProject(ProjId, Caller),
+    ResumeProject(ProjId, Caller),
+    SetScope(ProjId, Caller, Scope),
+    PauseAll(Option<ProjId>),
+    ResumeAll,
+    ResizeLimit,
+    StartWriteStep(ProjId, Caller),
+    FinishStep(ProjId),
+}
+
+struct GovernanceModel {}
+
+impl verify.Model<GovWorld, GovMove> for GovernanceModel {
+    fn init(_m: Self, mut out: Vec<GovWorld>) {
+        out.push(GovWorld {
+            p0: ProjState { owner: .Some(.A) },
+            p1: ProjState { owner: .None },
+        })
+    }
+
+    fn actions(_m: Self, s: GovWorld, mut out: Vec<GovMove>) {
+        for p in [ProjId.P0, .P1] {
+            let ps = s.get(p)
+            for c in [Caller.A, .B] {
+                out.push(.Claim(p, c))
+                if ps.owner != .None && ps.owner != .Some(c) {
+                    out.push(.Takeover(p, c, false))
+                    out.push(.Takeover(p, c, true))
+                }
+                if ps.owner != .None { out.push(.Handoff(p, c)) }
+                if !ps.paused { out.push(.PauseProject(p, c)) } else { out.push(.ResumeProject(p, c)) }
+                if ps.scope != .Manual { out.push(.SetScope(p, c, .Manual)) }
+                if ps.scope != .Read { out.push(.SetScope(p, c, .Read)) }
+                if ps.scope != .All { out.push(.SetScope(p, c, .All)) }
+                if ps.running_step == .None { out.push(.StartWriteStep(p, c)) }
+            }
+            if ps.running_step != .None { out.push(.FinishStep(p)) }
+        }
+        if !s.global_pause {
+            out.push(.PauseAll(.None))
+            out.push(.PauseAll(.Some(.P0)))
+            out.push(.PauseAll(.Some(.P1)))
+        } else {
+            out.push(.ResumeAll)
+        }
+        out.push(.ResizeLimit)
+    }
+
+    fn step(_m: Self, s: GovWorld, e: GovMove) -> Option<GovWorld> {
+        let next = s
+        match e {
+            .Claim(pid, caller) => {
+                let p = s.get(pid)
+                let paused = s.is_paused(pid)
+                let d = decide_governance(.Claim, GovernanceFacts {
+                    scope: p.scope, paused, has_owner: p.owner != .None, is_owner: p.owner == .Some(caller),
+                })
+                if d == .SetOwner {
+                    if p.owner != .None && p.owner != .Some(caller) { next.violated_auth = true }
+                    match pid { .P0 => next.p0.owner = .Some(caller), .P1 => next.p1.owner = .Some(caller) }
+                }
+            },
+            .Takeover(pid, caller, matches_owner) => {
+                let p = s.get(pid)
+                let paused = s.is_paused(pid)
+                let d = decide_governance(.Claim, GovernanceFacts {
+                    scope: p.scope, paused, has_owner: p.owner != .None, is_owner: p.owner == .Some(caller),
+                    has_from: true, from_matches_owner: matches_owner, has_note: true,
+                })
+                if d == .TransferOwner {
+                    if !matches_owner { next.violated_auth = true }
+                    match pid { .P0 => next.p0.owner = .Some(caller), .P1 => next.p1.owner = .Some(caller) }
+                }
+            },
+            .Handoff(pid, caller) => {
+                let p = s.get(pid)
+                let paused = s.is_paused(pid)
+                let dest = if caller == .A { Caller.B } else { Caller.A }
+                let d = decide_governance(.Handoff, GovernanceFacts {
+                    scope: p.scope, paused, has_owner: p.owner != .None, is_owner: p.owner == .Some(caller),
+                    has_destination: true, has_note: true,
+                })
+                if d == .TransferOwner {
+                    if p.owner != .Some(caller) { next.violated_auth = true }
+                    match pid { .P0 => next.p0.owner = .Some(dest), .P1 => next.p1.owner = .Some(dest) }
+                }
+            },
+            .PauseProject(pid, caller) => {
+                let p = s.get(pid)
+                let paused = s.is_paused(pid)
+                let d = decide_governance(.Pause, GovernanceFacts {
+                    scope: p.scope, paused, has_owner: p.owner != .None, is_owner: p.owner == .Some(caller),
+                })
+                if d == .SetProjectPause {
+                    if p.owner != .None && p.owner != .Some(caller) { next.violated_auth = true }
+                    match pid { .P0 => next.p0.paused = true, .P1 => next.p1.paused = true }
+                }
+            },
+            .ResumeProject(pid, caller) => {
+                let p = s.get(pid)
+                let paused = s.is_paused(pid)
+                let d = decide_governance(.Resume, GovernanceFacts {
+                    scope: p.scope, paused, has_owner: p.owner != .None, is_owner: p.owner == .Some(caller),
+                })
+                if d == .ClearProjectPause {
+                    if p.owner != .None && p.owner != .Some(caller) { next.violated_auth = true }
+                    match pid { .P0 => next.p0.paused = false, .P1 => next.p1.paused = false }
+                } else if p.owner == .None || p.owner == .Some(caller) {
+                    next.violated_owner_locked_out = true
+                }
+            },
+            .SetScope(pid, caller, target_scope) => {
+                let p = s.get(pid)
+                let paused = s.is_paused(pid)
+                let d = decide_governance(.ScopeChange, GovernanceFacts {
+                    scope: p.scope, paused, has_owner: p.owner != .None, is_owner: p.owner == .Some(caller),
+                    valid_scope: true,
+                })
+                if d == .SetScope {
+                    if p.owner != .None && p.owner != .Some(caller) { next.violated_auth = true }
+                    match pid { .P0 => next.p0.scope = target_scope, .P1 => next.p1.scope = target_scope }
+                } else if p.owner == .None || p.owner == .Some(caller) {
+                    next.violated_owner_locked_out = true
+                }
+            },
+            .PauseAll(exc) => {
+                if decide_governance(.PauseAll, GovernanceFacts { has_except: exc != .None }) == .SetGlobalPause {
+                    next.global_pause = true
+                    next.global_exception = exc
+                }
+            },
+            .ResumeAll => {
+                if decide_governance(.ResumeAll, GovernanceFacts {}) == .ClearGlobalPause {
+                    next.global_pause = false
+                    next.global_exception = .None
+                    // Project-level pauses must be preserved!
+                    if (s.p0.paused && !next.p0.paused) || (s.p1.paused && !next.p1.paused) {
+                        next.violated_resume_global_cleared_proj = true
+                    }
+                }
+            },
+            .ResizeLimit => {
+                let new_lim: u32 = if s.limit == 1 { 2 } else { 1 }
+                if decide_governance(.Limit, GovernanceFacts { valid_limit: true, limit_value: new_lim }) == .SetLimit {
+                    next.limit = new_lim
+                }
+            },
+            .StartWriteStep(pid, caller) => {
+                let p = s.get(pid)
+                let owned_by_other = p.owner != .None && p.owner != .Some(caller)
+                let paused = s.is_paused(pid)
+                let perm = access(p.scope, .Write, owned_by_other, paused)
+                let cap = admit(false, true, s.active_steps(), s.limit)
+                if perm == .Allow && cap == .Allow {
+                    if owned_by_other { next.violated_prev_owner_work = true }
+                    if paused || p.scope != .All { next.violated_subsequent_step = true }
+                    if s.global_pause && s.global_exception != .Some(pid) { next.violated_exception_leak = true }
+                    match pid { .P0 => next.p0.running_step = .Some(caller), .P1 => next.p1.running_step = .Some(caller) }
+                }
+            },
+            .FinishStep(pid) => {
+                // A running step may finish regardless of subsequent pause/scope/owner/limit changes.
+                match pid { .P0 => next.p0.running_step = .None, .P1 => next.p1.running_step = .None }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: GovWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_auth { broken.push(verify.FailureId.invariant("gov", .Custom("unauthorized_change"))) }
+        if s.violated_prev_owner_work { broken.push(verify.FailureId.invariant("gov", .Custom("stale_owner_work"))) }
+        if s.violated_exception_leak { broken.push(verify.FailureId.invariant("gov", .Custom("exception_leak"))) }
+        if s.violated_resume_global_cleared_proj { broken.push(verify.FailureId.invariant("gov", .Custom("lost_project_pause"))) }
+        if s.violated_owner_locked_out { broken.push(verify.FailureId.invariant("gov", .Custom("owner_locked_out"))) }
+        if s.violated_subsequent_step { broken.push(verify.FailureId.invariant("gov", .Custom("restricted_step"))) }
+        // Invariant: global pause with exception for P0 must keep P1 paused (unless P0 is individually paused).
+        if s.global_pause && s.global_exception == .Some(.P0) && !s.is_paused(.P1) {
+            broken.push(verify.FailureId.invariant("gov", .Custom("exception_unlocked_p1")))
+        }
+        // Invariant: owner ALWAYS retains .Manage permission even when paused and scope == .Manual.
+        for pid in [ProjId.P0, .P1] {
+            let p = s.get(pid)
+            if p.owner is .Some(owner) {
+                if access(p.scope, .Manage, false, s.is_paused(pid)) != .Allow {
+                    broken.push(verify.FailureId.invariant("gov", .Custom("owner_cannot_manage")))
+                }
+                let other = if owner == .A { Caller.B } else { Caller.A }
+                if access(p.scope, .Manage, true, s.is_paused(pid)) != .Owned {
+                    broken.push(verify.FailureId.invariant("gov", .Custom("two_effective_owners")))
+                }
+                if access(p.scope, .Write, true, s.is_paused(pid)) != .Owned {
+                    broken.push(verify.FailureId.invariant("gov", .Custom("foreign_write")))
+                }
+                let _ = other
+            }
+        }
+    }
+}
+
+test "governance model verifies multi-project ownership, pauses, exceptions, scopes and running steps" {
+    let graph = verify.spec<GovernanceModel, GovWorld, GovMove>(GovernanceModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_running_across_pause = false
+    let saw_global_except_isolated = false
+    let saw_handoff_to_b = false
+    let saw_project_pause_after_global_resume = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.p0.running_step == .Some(.A) && s.p0.paused && s.p0.scope == .Manual {
+                saw_running_across_pause = true
+            }
+            if s.global_pause && s.global_exception == .Some(.P0) && !s.is_paused(.P0) && s.is_paused(.P1) {
+                saw_global_except_isolated = true
+            }
+            if s.p0.owner == .Some(.B) && s.p0.running_step == .Some(.A) {
+                saw_handoff_to_b = true
+            }
+            if !s.global_pause && s.p0.paused && !s.p1.paused {
+                saw_project_pause_after_global_resume = true
+            }
+        }
+    }
+    assert saw_running_across_pause
+    assert saw_global_except_isolated
+    assert saw_handoff_to_b
+    assert saw_project_pause_after_global_resume
+}

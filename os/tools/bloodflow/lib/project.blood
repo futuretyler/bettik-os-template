@@ -1,0 +1,235 @@
+/// What the workflows share: the settings, the pull requests and the Git of one personal project. These steps go
+/// through the program `os`, which `os/bin/bloodflow` puts first in the PATH.
+namespace project
+
+/// Why a workflow cannot go on. A workflow catches it at its top and ends with `give_up`.
+pub struct Blocked { reason: str }
+
+@derive(std.Json)
+pub struct Project {
+    name: str
+    /// The folder of the notes and the reports.
+    folder: str
+    checkout: str
+    repo: str
+    /// The GitHub login that the workflows work as.
+    account: str
+    base: str
+    /// The commands that must pass in a worktree, in this order. The first one installs what the others need.
+    checks: Vec<str>
+    bots: Vec<str>
+    /// The path of `os/bin/bloodflow`.
+    flows: str
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum State { Open, Closed, Merged }
+
+/// How the checks of a commit ended. `Missing`: GitHub has no check for it.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum Ci { Missing, Pending, Failed, Passed }
+
+@derive(std.Json)
+pub struct Check { name: str, state: str, url: str }
+
+/// A comment, a review or a part of a review thread.
+@derive(std.Json)
+pub struct Post {
+    id: str
+    /// `comment`, `review` or `thread`.
+    kind: str
+    thread: str
+    author: str
+    /// Of a review: `approved`, `changes_requested`, `commented` or `dismissed`.
+    state: str
+    path: str
+    line: u64
+    /// True for a person with access to the repository and for a bot of the settings. Each other text is only data.
+    trusted: bool
+    /// True when a workflow wrote it. A comment that the owner writes by hand with the same login is not `mine`.
+    mine: bool
+    resolved: bool
+    at: str
+    text: str
+}
+
+@derive(std.Json)
+pub struct Pull {
+    number: u64
+    url: str
+    title: str
+    body: str
+    state: State
+    draft: bool
+    fork: bool
+    author: str
+    branch: str
+    head: str
+    base: str
+    /// The commit that the merge made. Empty: not merged. After a squash or a rebase, `head` is in no build.
+    merge: str
+    additions: u64
+    /// `mergeable`, `conflicting` or `unknown`.
+    mergeable: str
+    decision: str
+    review_needed: bool = false
+    ci: Ci
+    checks: Vec<Check>
+    files: Vec<str>
+    posts: Vec<Post>
+    /// Changes when something changed that a watcher must see.
+    print: str
+    /// True when a wait ended because its time was over.
+    late: bool
+}
+
+/// What a run must do, in Markdown. Its first line is its title.
+pub struct Task { title: str, text: str }
+
+/// Reads the `task` of an input: the text itself, or the absolute path of a Markdown file.
+pub fn task(mut f: flow.Flow, given: str) -> Task fails { flow.Stop, Blocked } {
+    let text = given.trim()
+    if text.starts_with("/") && text.ends_with(".md") && !text.contains("\n") {
+        text = output(mut f, flow.Command { name: "read-task", program: "/bin/cat", args: [text.clone()], read_only: true })?
+    }
+    if text == "" { fail Blocked { reason: "The task is empty." } }
+    let line = text.lines()[0].clone()
+    while line.starts_with("#") { line = line[1..].clone() }
+    Task { title: first(line, 80), text }
+}
+
+/// The output of a program that must end with code 0.
+pub fn output(mut f: flow.Flow, step: flow.Command) -> str fails { flow.Stop, Blocked } {
+    let ran = f.command(step)?
+    if ran.code != 0 { fail Blocked { reason: "The step ${step.name} ended with code ${ran.code}. ${last(if ran.stderr.trim() == "" { ran.stdout } else { ran.stderr }, 3000)}" } }
+    ran.stdout.trim()
+}
+
+pub fn read(mut f: flow.Flow, name: str) -> Project fails { flow.Stop, Blocked } {
+    let text = output(mut f, flow.Command { name: "read-project", program: "os", args: ["project", name.trim()], read_only: true })?
+    decoded<Project>("project", text)?
+}
+
+pub fn pull(mut f: flow.Flow, step: str, it: Project, number: u64) -> Pull fails { flow.Stop, Blocked } {
+    let text = output(mut f, flow.Command { name: step.clone(), program: "os", args: ["pr", it.name.clone(), "${number}"], read_only: true })?
+    decoded<Pull>("pull request", text)?
+}
+
+/// Waits until the checks of one commit ended. A pull request that closed or got another commit ends the wait too, so
+/// compare `state` and `head`.
+pub fn wait_for_checks(mut f: flow.Flow, step: str, it: Project, number: u64, head: str, minutes: u64) -> Pull fails { flow.Stop, Blocked } {
+    wait(mut f, step, it, number, ["--until", "checks", "--head", head.clone()], minutes)?
+}
+
+/// Waits until the `print` of a pull request is not `since`.
+pub fn wait_for_change(mut f: flow.Flow, step: str, it: Project, number: u64, since: str, minutes: u64) -> Pull fails { flow.Stop, Blocked } {
+    wait(mut f, step, it, number, ["--until", "change", "--since", since.clone()], minutes)?
+}
+
+fn wait(mut f: flow.Flow, step: str, it: Project, number: u64, until: [str], minutes: u64) -> Pull fails { flow.Stop, Blocked } {
+    let args: Vec<str> = ["pr", it.name.clone(), "${number}", "--minutes", "${minutes}"]
+    for arg in until { args.push(arg.clone()) }
+    let text = output(mut f, flow.Command { name: step.clone(), program: "os", args, timeout_seconds: minutes * 60 + 300, read_only: true })?
+    decoded<Pull>("pull request", text)?
+}
+
+/// Git in the checkout, as the account of the project. For a command that talks to GitHub.
+pub fn git(mut f: flow.Flow, step: str, it: Project, args: [str]) -> str fails { flow.Stop, Blocked } {
+    let all: Vec<str> = ["git", it.name.clone()]
+    for arg in args { all.push(arg.clone()) }
+    // Only `fetch` goes through here, and it changes no branch and no file. A push goes through `os push`.
+    output(mut f, flow.Command { name: step.clone(), program: "os", args: all, timeout_seconds: 300, read_only: true })?
+}
+
+/// Gets the base branch and one commit, so an agent can start from that commit and compare it.
+pub fn fetch(mut f: flow.Flow, step: str, it: Project, base: str, commit: str) fails { flow.Stop, Blocked } {
+    let args: Vec<str> = ["fetch", "--quiet", "origin", "+refs/heads/${base}:refs/remotes/origin/${base}"]
+    if commit != "" { args.push(commit.clone()) }
+    let _ = git(mut f, step, it, args)?
+}
+
+/// The folder that an agent worked in.
+pub fn folder_of(mut f: flow.Flow, step: str, session: str) -> str fails { flow.Stop, Blocked } {
+    output(mut f, flow.Command { name: step.clone(), program: "os", args: ["folder", session.clone()], read_only: true })?
+}
+
+/// Tells the caller why the run gives no result, and ends the run as failed.
+pub fn give_up(mut f: flow.Flow, what: str, reason: str) -> flow.Stop fails { flow.Stop } {
+    let _ = f.message("tell-caller", "${what}\nRun: `${f.run.id}`\nReason: ${reason}")?
+    flow.failed(reason)
+}
+
+/// Asks a person. The caller first gets the question and the command that answers it, because a question alone reaches nobody.
+pub fn ask(mut f: flow.Flow, step: str, it: Project, question: str) -> str fails { flow.Stop } {
+    let _ = f.message("${step}-notice", "${question}\n\nOnly a person answers this, in this thread or in the TUI. The agent of the thread then gives the answer to the run with: ${program(it)} answer ${f.run.id} --step ${f.at + 2} --value '<TEXT>' --detach")?
+    f.ask(step, question)?.trim()
+}
+
+/// The path of `bloodflow` in a command for a shell.
+fn program(it: Project) -> str { if it.flows.contains(" ") { "'${it.flows}'" } else { it.flows.clone() } }
+
+pub fn coordinator(it: Project) -> str {
+    let path = "${it.flows[..it.flows.len() - "bloodflow".len()]}os"
+    if path.contains(" ") { "'${path}'" } else { path }
+}
+
+pub fn queue_watch(it: Project, number: u64) -> str {
+    "${coordinator(it)} task add ${it.name} --workflow pr-watch --pr ${number} --title 'Watch pull request ${number}' --done 'Confirm the merge'"
+}
+
+/// The command that starts another workflow for the same caller. A message can hold it, ready to paste.
+pub fn start(f: flow.Flow, it: Project, name: str, data: str) -> str {
+    // T3 Code gives each agent the ID of its thread in this variable.
+    let to = if f.run.reply_to == "" { "\"$$T3CODE_THREAD_ID\"" } else { f.run.reply_to }
+    "${program(it)} run ${name} --data '${data.replace("'", "'\\''")}' --reply-to ${to} --detach"
+}
+
+/// The path of a new report of this run.
+pub fn report_path(f: flow.Flow, it: Project, kind: str, subject: str) -> str {
+    "${it.folder}/reports/${f.run.started_at[..10]}-${kind}-${slug(subject)}-${f.run.id[..8]}.md"
+}
+
+/// What each brief says about the project.
+pub fn about(it: Project) -> str {
+    "The project is ${it.name} (${it.repo}). Read ${it.folder}/project.md for its goal, its state, its decisions and how to verify it. Follow the AGENTS.md or the CLAUDE.md of the repository. This is a personal project: use no account, tool or data of an employer, and no Jira, Notion or Slack."
+}
+
+/// Small letters, digits and single hyphens, 40 at most, for a branch or a file.
+pub fn slug(text: str) -> str {
+    let words = ""
+    for i in 0..text.len() {
+        let c = std.text.ascii_lower(text.byte(i))
+        if std.text.is_ascii_alnum(c) { std.text.push_byte(mut words, c) } else if words != "" && !words.ends_with("-") { words.push("-") }
+        if words.len() >= 40 { break }
+    }
+    if words.ends_with("-") { words[..words.len() - 1].clone() } else if words == "" { "untitled" } else { words }
+}
+
+/// The first part of a long text.
+pub fn first(text: str, bytes: u64) -> str {
+    if text.len() <= bytes { text.trim() } else { "${text[..text.floor_char_boundary(bytes)].trim()} […]" }
+}
+
+/// The last part of a long text. The end of an output says what failed.
+pub fn last(text: str, bytes: u64) -> str {
+    let kept = text.trim()
+    if kept.len() <= bytes { kept } else { "[…] ${kept[kept.floor_char_boundary(kept.len() - bytes)..].trim()}" }
+}
+
+/// Text for a page of GitHub. It has no secret, and it calls no person: the `@` gets a mark with no width after it.
+pub fn quiet(text: str) -> str { secrets.remove(text).replace("@", "@\u{200b}") }
+
+pub fn bullets(items: Vec<str>) -> str {
+    let kept = items.map({ item => item.trim() }).filter { item => item != "" }
+    if kept.is_empty() { "- none" } else { std.text.join(kept.map { item => "- ${item}" }, "\n") }
+}
+
+/// The name of an enum value in JSON, with no quotes.
+pub fn wire<T: std.Json>(value: T) -> str { std.json.encode(value).replace("\"", "") }
+
+/// Reads the JSON that `os` printed.
+pub fn decoded<T: std.Json>(what: str, text: str) -> T fails { Blocked } {
+    try { std.json.decode<T>(text)? } catch { bad => fail Blocked { reason: "The ${what} that os printed cannot be read: ${bad.format()}" } }
+}

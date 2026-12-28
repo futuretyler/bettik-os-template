@@ -1,0 +1,55 @@
+namespace decision
+
+test "snapshot identity requires exact personal account and private writable repo" {
+    let ok = SnapshotIdentityFacts {
+        has_token: true, login_matches: true, user_id_matches: true,
+        repo_id_matches: true, full_name_matches: true, owner_id_matches: true,
+        is_private: true, visibility_private: true, not_archived: true,
+        default_branch_main: true, can_push: true,
+    }
+    assert snapshot_github_identity(ok) == .Allow
+    assert snapshot_github_identity(SnapshotIdentityFacts { has_token: false, ..ok }) == .MissingToken
+    assert snapshot_github_identity(SnapshotIdentityFacts { login_matches: false, ..ok }) == .WrongAccount
+    assert snapshot_github_identity(SnapshotIdentityFacts { user_id_matches: false, ..ok }) == .WrongAccount
+    assert snapshot_github_identity(SnapshotIdentityFacts { is_private: false, ..ok }) == .WrongRepository
+    assert snapshot_github_identity(SnapshotIdentityFacts { visibility_private: false, ..ok }) == .WrongRepository
+    assert snapshot_github_identity(SnapshotIdentityFacts { not_archived: false, ..ok }) == .WrongRepository
+    assert snapshot_github_identity(SnapshotIdentityFacts { can_push: false, ..ok }) == .WrongRepository
+}
+
+test "snapshot checkout, run authorization, base divergence and publish decisions" {
+    let tree = SnapshotTreeFacts { is_home_root: true, on_main: true, no_conflicts: true, has_files: true }
+    assert snapshot_checkout_ready(tree) == .Allow
+    assert snapshot_checkout_ready(SnapshotTreeFacts { on_main: false, ..tree }) == .DenyCheckout
+    assert snapshot_checkout_ready(SnapshotTreeFacts { has_sensitive_file: true, ..tree }) == .DenySensitiveFile
+    assert snapshot_checkout_ready(SnapshotTreeFacts { has_external_link: true, ..tree }) == .DenyExternalLink
+    assert snapshot_checkout_ready(SnapshotTreeFacts { has_special_file: true, ..tree }) == .DenySpecialFile
+    assert snapshot_checkout_ready(SnapshotTreeFacts { has_files: false, ..tree }) == .DenyEmpty
+
+    let run = SnapshotRunFacts {
+        has_run_env: true, is_first_step: true, run_found: true, is_snapshot_workflow: true,
+        is_running: true, is_live_run: true, step_open: true, description_matches: true,
+        target_is_home: true, is_active_approved_version: true, request_matches: true,
+    }
+    assert snapshot_run_authorized(run) == .Allow
+    assert snapshot_run_authorized(SnapshotRunFacts { has_run_env: false, ..run }) == .DenyMissingEnv
+    assert snapshot_run_authorized(SnapshotRunFacts { is_live_run: false, ..run }) == .DenyUnapprovedRun
+    assert snapshot_run_authorized(SnapshotRunFacts { is_active_approved_version: false, ..run }) == .DenyUnapprovedRun
+    assert snapshot_run_authorized(SnapshotRunFacts { description_matches: false, ..run }) == .DenyUnapprovedRun
+
+    assert snapshot_fast_path(true, true, true, true) == .SkipFetchUnchanged
+    assert snapshot_fast_path(false, true, true, true) == .FetchAndDiff
+    assert snapshot_fast_path(true, true, false, true) == .FetchAndDiff
+
+    assert snapshot_base_check(true, true, false, false) == .Allow
+    assert snapshot_base_check(true, false, true, false) == .Allow
+    assert snapshot_base_check(true, false, false, true) == .DenyDiverged
+    assert snapshot_base_check(false, false, false, true) == .Allow
+    assert snapshot_base_check(false, false, false, false) == .DenyDiverged
+
+    assert snapshot_publish_action(false, false, false) == .PreviewUnchanged
+    assert snapshot_publish_action(true, false, false) == .RecordUnchanged
+    assert snapshot_publish_action(true, true, false) == .DenyDiverged
+    assert snapshot_publish_action(false, true, true) == .PreviewReady
+    assert snapshot_publish_action(true, true, true) == .Publish
+}

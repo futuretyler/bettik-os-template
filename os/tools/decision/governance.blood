@@ -1,0 +1,133 @@
+namespace decision
+
+// Deterministic project governance decisions: ownership claims, handoffs,
+// takeovers, global and project pauses, exceptions, scopes and capacity limits.
+// Reuses engine.blood's `access` and `admit` directly; never duplicates them.
+
+@derive(Copy, Eq, Hash)
+pub enum PauseSource {
+    None,
+    Project,
+    Global,
+}
+
+// Individual project pauses take precedence and survive resuming a global pause.
+// A global pause exception applies strictly to the named project.
+pub fn effective_pause(project_paused: bool, global_paused: bool, is_exception: bool) -> PauseSource {
+    if project_paused { return .Project }
+    if global_paused && !is_exception { .Global } else { .None }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GovernanceAction {
+    Limit,
+    PauseAll,
+    ResumeAll,
+    Claim,
+    Handoff,
+    ScopeChange,
+    Pause,
+    Resume,
+}
+
+@derive(Copy, Eq)
+pub struct GovernanceFacts {
+    scope: Scope = .All
+    paused: bool = false
+    has_owner: bool = false
+    is_owner: bool = false
+    has_from: bool = false
+    from_matches_owner: bool = false
+    has_destination: bool = false
+    has_note: bool = false
+    has_except: bool = false
+    valid_scope: bool = false
+    valid_limit: bool = false
+    limit_value: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GovernanceDecision {
+    SetLimit,
+    SetGlobalPause,
+    ClearGlobalPause,
+    SetOwner,
+    TransferOwner,
+    Noop,
+    SetScope,
+    SetProjectPause,
+    ClearProjectPause,
+    DenyInvalidLimit,
+    DenyExceptOnlyPauseAll,
+    DenyOwned,
+    DenyTakeoverEvidence,
+    DenyHandoffArgs,
+    DenyInvalidScope,
+}
+
+pub fn decide_governance(action: GovernanceAction, f: GovernanceFacts) -> GovernanceDecision {
+    match action {
+        .Limit => {
+            if f.valid_limit && f.limit_value >= 1 && f.limit_value <= 100 { .SetLimit } else { .DenyInvalidLimit }
+        },
+        .PauseAll => .SetGlobalPause,
+        .ResumeAll => {
+            if f.has_except { .DenyExceptOnlyPauseAll } else { .ClearGlobalPause }
+        },
+        .Claim | .Handoff | .ScopeChange | .Pause | .Resume => {
+            if f.has_except { return .DenyExceptOnlyPauseAll }
+            let owned_by_other = f.has_owner && !f.is_owner
+            match action {
+                .Claim => {
+                    if f.has_from {
+                        if !f.from_matches_owner || !f.has_note { return .DenyTakeoverEvidence }
+                        return if f.is_owner { .Noop } else { .TransferOwner }
+                    }
+                    if access(f.scope, .Manage, owned_by_other, f.paused) != .Allow { return .DenyOwned }
+                    if f.is_owner { .Noop } else { .SetOwner }
+                },
+                .Handoff => {
+                    if access(f.scope, .Manage, owned_by_other, f.paused) != .Allow { return .DenyOwned }
+                    if !f.has_owner || !f.has_destination || !f.has_note { return .DenyHandoffArgs }
+                    .TransferOwner
+                },
+                .ScopeChange => {
+                    if access(f.scope, .Manage, owned_by_other, f.paused) != .Allow { return .DenyOwned }
+                    if !f.valid_scope { return .DenyInvalidScope }
+                    .SetScope
+                },
+                .Pause => {
+                    if access(f.scope, .Manage, owned_by_other, f.paused) != .Allow { return .DenyOwned }
+                    .SetProjectPause
+                },
+                .Resume => {
+                    if access(f.scope, .Manage, owned_by_other, f.paused) != .Allow { return .DenyOwned }
+                    .ClearProjectPause
+                },
+                _ => .DenyOwned,
+            }
+        },
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SetupGovernanceDecision {
+    Allow,
+    DenyNotHome,
+    DenyNotThread,
+    DenyReservedName,
+    DenyOwnsOther,
+    DenyOwned,
+}
+
+// Enforce single-project thread ownership and reserved-name rules during `os setup`.
+pub fn decide_setup_governance(in_home: bool, is_t3_thread: bool, is_reserved_all: bool,
+                               owns_other_project: bool, existing_project: bool,
+                               owned_by_other: bool) -> SetupGovernanceDecision {
+    if !in_home { return .DenyNotHome }
+    if !is_t3_thread { return .DenyNotThread }
+    if is_reserved_all { return .DenyReservedName }
+    if owns_other_project { return .DenyOwnsOther }
+    if existing_project && access(.All, .Manage, owned_by_other, false) != .Allow { return .DenyOwned }
+    .Allow
+}

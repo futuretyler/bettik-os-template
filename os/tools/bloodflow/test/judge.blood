@@ -1,0 +1,29 @@
+/// Reads a file, lets an agent judge it, saves the verdict, counts it and tells the caller.
+namespace workflow
+
+@derive(std.Json)
+pub struct Input { file: str, folder: str }
+
+@derive(std.Json)
+pub struct Output { good: bool, reason: str, sent: bool }
+
+@derive(flow.Shape, std.Json)
+pub struct Verdict {
+    /// True when the text is good.
+    good: bool
+    reason: str
+}
+
+pub fn run(input: Input, mut f: flow.Flow) -> Output fails { flow.Stop } {
+    f.set_title("Judge ${input.file}")
+    let text = f.command(flow.Command { name: "read-file", program: "/bin/cat", args: [input.file.clone()], read_only: true })?
+    if text.code != 0 { fail flow.failed("The file cannot be read: ${text.stderr.trim()}") }
+    let (good, reason) = match f.agent<Verdict>(flow.Agent { name: "judge", role: "judge", title: "Judge", prompt: "Is this good? ${text.stdout}", read_only: true })? {
+        .Done { value, .. } => (value.good, value.reason.clone()),
+        .Failed { reason, .. } => (false, "no verdict: ${reason}"),
+    }
+    f.write("save-verdict", "${input.folder}/verdict.txt", "good: ${good}\n")?
+    let _ = f.command(flow.Command { name: "count", program: "/bin/sh", args: ["-c", "echo done >> count.txt"], directory: input.folder.clone() })?
+    let told = f.message("tell-caller", "good: ${good}. ${reason}")?
+    Output { good, reason, sent: told.sent }
+}

@@ -1,0 +1,209 @@
+namespace decision
+
+// Bounded state-space model checking for GitHub & Git operation safety:
+// concurrent writers, stale observations, lost responses after successful writes,
+// partial failures (reply landed before resolve), duplicate retries, and
+// draft-to-ready gating under changing heads and ambiguous CI/mergeability.
+
+@derive(Copy, Eq, Hash)
+enum CommitId { None, Base, Ours, Concurrent }
+
+@derive(Copy, Eq, Hash)
+enum PrSlot { None, OursDraft, OursReady, Foreign }
+
+@derive(Copy, Eq, Hash)
+struct RemoteWorld {
+    // True remote branch head
+    remote_head: CommitId = .Base
+    // Stale cached observation seen by workflow before re-reading remote
+    stale_obs: CommitId = .Base
+    // Remote PR state on the branch
+    pr: PrSlot = .None
+    pr_count: u32 = 0
+    // Current CI and mergeability on the remote PR
+    ci: CiStatus = .Pending
+    mergeable: MergeableState = .Unknown
+    // Counts of remote mutations performed by workflow retries
+    comments_posted: u32 = 0
+    replies_posted: u32 = 0
+    thread_resolved: bool = false
+    // Whether caller lost the response after a remote write (triggering retry)
+    lost_response: bool = false
+    // Safety violation flags
+    violated_overwrite: bool = false
+    violated_dup_pr: bool = false
+    violated_dup_comment: bool = false
+    violated_dup_reply: bool = false
+    violated_unsafe_ready: bool = false
+}
+
+@derive(Copy)
+enum RemoteMove {
+    // Another writer pushes Concurrent onto the branch
+    ConcurrentWriterPush,
+    // Workflow attempts push(was=Base, commit=Ours); arg = response_lost
+    WorkflowPush(bool),
+    // Workflow attempts open-pr (idempotent retry); arg = response_lost
+    WorkflowOpenPr(bool),
+    // Foreign user opens a PR on the branch first
+    ForeignOpenPr,
+    // CI and mergeability settle to Passed + Mergeable
+    ChecksPass,
+    // Workflow attempts ready-pr for head=Ours
+    WorkflowReady,
+    // Workflow attempts comment with marker; arg = response_lost
+    WorkflowComment(bool),
+    // Workflow attempts reply + resolve; arg = partial_fail_before_resolve
+    WorkflowReplyResolve(bool),
+}
+
+struct GithubSafetyModel {}
+
+impl verify.Model<RemoteWorld, RemoteMove> for GithubSafetyModel {
+    fn init(_m: Self, mut out: Vec<RemoteWorld>) {
+        out.push(RemoteWorld {})
+    }
+
+    fn actions(_m: Self, s: RemoteWorld, mut out: Vec<RemoteMove>) {
+        if s.remote_head == .Base { out.push(.ConcurrentWriterPush) }
+        out.push(.WorkflowPush(false))
+        if !s.lost_response && s.remote_head == .Base { out.push(.WorkflowPush(true)) }
+        if s.pr == .None { out.push(.ForeignOpenPr) }
+        out.push(.WorkflowOpenPr(false))
+        if !s.lost_response && s.pr == .None { out.push(.WorkflowOpenPr(true)) }
+        if s.pr == .OursDraft && (s.ci != .Passed || s.mergeable != .Mergeable) {
+            out.push(.ChecksPass)
+        }
+        if s.pr is .OursDraft | .OursReady {
+            out.push(.WorkflowReady)
+            out.push(.WorkflowComment(false))
+            if !s.lost_response && s.comments_posted == 0 { out.push(.WorkflowComment(true)) }
+            out.push(.WorkflowReplyResolve(false))
+            if s.replies_posted == 0 { out.push(.WorkflowReplyResolve(true)) }
+        }
+    }
+
+    fn step(_m: Self, s: RemoteWorld, e: RemoteMove) -> Option<RemoteWorld> {
+        let next = s
+        match e {
+            .ConcurrentWriterPush => {
+                next.remote_head = .Concurrent
+                // Note: stale_obs intentionally remains .Base to test stale observations!
+            },
+            .WorkflowPush(lose_ack) => {
+                // Host always reads fresh ls-remote before deciding push!
+                let d = decide_push(PushFacts {
+                    same_repo: true, valid_branch: true, valid_commit: true, valid_was: true,
+                    is_base_branch: false,
+                    remote_matches_commit: s.remote_head == .Ours,
+                    remote_matches_was: s.remote_head == .Base,
+                    has_was: true, is_ancestor: true,
+                })
+                if d == .Execute {
+                    if s.remote_head == .Concurrent { next.violated_overwrite = true }
+                    next.remote_head = .Ours
+                    next.stale_obs = .Ours
+                    next.lost_response = lose_ack
+                } else if d == .AlreadyComplete {
+                    next.lost_response = false
+                }
+            },
+            .ForeignOpenPr => {
+                next.pr = .Foreign
+                next.pr_count = 1
+            },
+            .WorkflowOpenPr(lose_ack) => {
+                let d = decide_open_pull(s.pr_count, s.pr is .OursDraft | .OursReady | .Foreign, s.pr is .OursDraft | .OursReady)
+                if d == .Create {
+                    if s.pr_count > 0 { next.violated_dup_pr = true }
+                    next.pr = .OursDraft
+                    next.pr_count += 1
+                    next.lost_response = lose_ack
+                } else if d == .ReuseExisting {
+                    next.lost_response = false
+                }
+            },
+            .ChecksPass => {
+                next.ci = .Passed
+                next.mergeable = .Mergeable
+            },
+            .WorkflowReady => {
+                let d = decide_ready_pull(ReadyFacts {
+                    pull_state: .Open,
+                    same_head: s.remote_head == .Ours,
+                    ci: s.ci,
+                    is_fork: false,
+                    same_author: true,
+                    mergeable: s.mergeable,
+                    is_draft: s.pr == .OursDraft,
+                })
+                if d == .MarkReady {
+                    if s.remote_head != .Ours || s.ci != .Passed || s.mergeable != .Mergeable {
+                        next.violated_unsafe_ready = true
+                    }
+                    next.pr = .OursReady
+                }
+            },
+            .WorkflowComment(lose_ack) => {
+                let d = decide_comment(s.comments_posted > 0)
+                if d == .Post {
+                    if s.comments_posted > 0 { next.violated_dup_comment = true }
+                    next.comments_posted += 1
+                    next.lost_response = lose_ack
+                } else {
+                    next.lost_response = false
+                }
+            },
+            .WorkflowReplyResolve(partial_fail) => {
+                let d = decide_reply(true, true, s.replies_posted > 0, true, s.thread_resolved)
+                match d {
+                    .ReplyAndResolve => {
+                        if s.replies_posted > 0 { next.violated_dup_reply = true }
+                        next.replies_posted += 1
+                        if !partial_fail { next.thread_resolved = true }
+                    },
+                    .ResolveOnly => {
+                        next.thread_resolved = true
+                    },
+                    .ReplyOnly => {
+                        if s.replies_posted > 0 { next.violated_dup_reply = true }
+                        next.replies_posted += 1
+                    },
+                    .Noop | .DenyOutsideRepo => {},
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: RemoteWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_overwrite { broken.push(verify.FailureId.invariant("github", .Custom("overwrite_concurrent"))) }
+        if s.violated_dup_pr || s.pr_count > 1 { broken.push(verify.FailureId.invariant("github", .Custom("dup_pr"))) }
+        if s.violated_dup_comment || s.comments_posted > 1 { broken.push(verify.FailureId.invariant("github", .Custom("dup_comment"))) }
+        if s.violated_dup_reply || s.replies_posted > 1 { broken.push(verify.FailureId.invariant("github", .Custom("dup_reply"))) }
+        if s.violated_unsafe_ready { broken.push(verify.FailureId.invariant("github", .Custom("unsafe_ready"))) }
+        if s.pr == .OursReady && s.remote_head != .Ours {
+            broken.push(verify.FailureId.invariant("github", .Custom("stale_ready")))
+        }
+    }
+}
+
+test "github safety model verifies concurrent writers, lost responses, partial reply recovery and ready gating" {
+    let graph = verify.spec<GithubSafetyModel, RemoteWorld, RemoteMove>(GithubSafetyModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_concurrent_preserved = false
+    let saw_partial_reply_resolved = false
+    let saw_ready_after_checks = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.remote_head == .Concurrent && s.stale_obs == .Base { saw_concurrent_preserved = true }
+            if s.replies_posted == 1 && s.thread_resolved { saw_partial_reply_resolved = true }
+            if s.pr == .OursReady && s.remote_head == .Ours && s.ci == .Passed && s.mergeable == .Mergeable {
+                saw_ready_after_checks = true
+            }
+        }
+    }
+    assert saw_concurrent_preserved
+    assert saw_partial_reply_resolved
+    assert saw_ready_after_checks
+}
