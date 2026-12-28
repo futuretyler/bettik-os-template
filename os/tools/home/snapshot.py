@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 
@@ -234,7 +235,8 @@ def capture(home, storage, *, publish, description, paths, installation=None):
     cfg = home_config.require_snapshot(installation or home, home)
     if publish:
         check_run(storage, description, cfg)
-    with tempfile.TemporaryDirectory(prefix="bettik-snapshot-") as tmp:
+    tmp = tempfile.mkdtemp(prefix="bettik-snapshot-")
+    try:
         folder = Path(tmp)
         execute(folder, ["git", "init", "--quiet", "-b", cfg.branch_short], cfg)
         tree = working_tree(home, folder, cfg)
@@ -250,7 +252,7 @@ def capture(home, storage, *, publish, description, paths, installation=None):
             {"publish": bool(publish), "hasSavedState": state is not None, "treeMatchesSaved": tree_matches, "tipMatchesSavedHead": tip_matches},
         ) == "skip_fetch_unchanged":
             return {"status": "unchanged", "changes": 0, "head": state["head"], "tree": tree}
-        execute(folder, ["git", "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "origin", cfg.branch], cfg, token=token,
+        execute(folder, ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "origin", cfg.branch], cfg, token=token,
                 error=f"Cannot fetch private origin/{cfg.branch_short}.")
         head = execute(folder, ["git", "rev-parse", "FETCH_HEAD"], cfg).strip().decode()
         diff = execute(folder, ["git", "diff", "--no-renames", "--name-only", "-z", head, tree], cfg)
@@ -283,3 +285,5 @@ def capture(home, storage, *, publish, description, paths, installation=None):
             raise ValueError(f"The published commit does not match private origin/{cfg.branch_short}.")
         remember(saved, commit, tree=tree)
         return {**result, "status": "published", "head": commit}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
