@@ -122,6 +122,8 @@ fn create(input: Input, it: project.Project, task: project.Task, mut f: flow.Flo
     change.body = built.body.trim()
 
     let head = passed(mut f, it, mut change, "check", start)?
+    let build_payload = "{\"taskText\":${std.json.encode(task.text)},\"answer\":${std.json.encode(built)}}"
+    let build_audit = project.audit_step(mut f, "audit-build", "builder", change.session.clone(), it.checkout.clone(), start.clone(), head.clone(), build_payload)?
     settle_text(mut f, mut change, "repair-text")?
     push(mut f, it, mut change, "push", input, "${project.slug(change.title)}-${f.run.id[..8]}", "", head)?
     let marker = "<!-- build-pr ${f.run.id} -->"
@@ -135,7 +137,7 @@ fn create(input: Input, it: project.Project, task: project.Task, mut f: flow.Flo
 
     let first = review.of(mut f, "review", it, review.Request { pull: pull.clone(), task: task.text.clone() })?
     change.report_path = project.report_path(f, it, "build", "${pull.number} ${change.title}")
-    change.report = "# Build: ${it.name}#${pull.number} ${change.title}\n\n- Pull request: ${pull.url}\n- Run: `${f.run.id}`\n- Session of the builder: `${change.session}`\n- Checks in the worktree, all with code 0 on each pushed commit:\n${std.text.join(it.checks.map { check => "  - `${check}`" }, "\n")}\n\n## The task\n${task.text}"
+    change.report = "# Build: ${it.name}#${pull.number} ${change.title}\n\n- Pull request: ${pull.url}\n- Run: `${f.run.id}`\n- Session of the builder: `${change.session}`\n- Checks in the worktree, all with code 0 on each pushed commit:\n${std.text.join(it.checks.map { check => "  - `${check}`" }, "\n")}\n\n## The task\n${task.text}${if build_audit.trim() == "" { "" } else { "\n\n${build_audit.trim()}" }}"
     note(mut f, mut change, "write-review", "## The review\n${review.report(first, head, "")}")?
     if !first.review.complete { fail project.Blocked { reason: "The review is not complete. ${first.review.summary}" } }
 
@@ -159,7 +161,9 @@ fn create(input: Input, it: project.Project, task: project.Task, mut f: flow.Flo
                 if head == reviewed && records[i].result == .Fixed && (change.body == old_body || todo[i].level == .Blocker || todo[i].file.trim() != "") { records[i] = open_record(i + 1, "The builder says that it is fixed, and there is no new commit${if change.body == old_body { " and no new text" } else { "" }}.") }
             }
         }
-        note(mut f, mut change, "write-answers", "## What the builder did with the findings\n${numbered(todo, records, false)}")?
+        let fix_payload = "{\"answer\":{\"records\":${std.json.encode(records)}}}"
+        let fix_audit = project.audit_step(mut f, "audit-fix", "builder", change.session.clone(), it.checkout.clone(), reviewed.clone(), head.clone(), fix_payload)?
+        note(mut f, mut change, "write-answers", "## What the builder did with the findings\n${numbered(todo, records, false)}${if fix_audit.trim() == "" { "" } else { "\n\n${fix_audit.trim()}" }}")?
         if head != reviewed { pull = wait_for_checks(mut f, it, change, "wait-for-fix-checks", head)? }
         let kept: Vec<str> = []
         for i in 0..todo.len() { if todo[i].level == .Blocker && records[i].result != .Fixed { kept.push("${todo[i].title}: ${records[i].reason}") } }

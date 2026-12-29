@@ -1,0 +1,64 @@
+namespace decision
+
+test "tool verify audit_warn never blocks and never hides missing trace" {
+    let obs: [ToolObligation; 6] = [
+        .ReviewerDiffInspection, .ClaimedCommand, .PostEditVerification,
+        .TaskFileCoverage, .NewExternalEndpoint, .ExternalAuthBlocker,
+    ]
+    let bad: [ReceiptEvidence; 4] = [.Missing, .Failed, .UnmatchedSource, .StaleBeforeEdit]
+    for ob in obs {
+        assert decide_tool_verify(VerifyFacts {
+            obligation: ob, evidence: .MatchedAuthoritative, tool_available: false,
+            retries: 0, max_retries: 1, mode: .AuditWarn,
+        }) == .Pass
+        assert decide_tool_verify(VerifyFacts {
+            obligation: ob, evidence: .TraceUnavailable, tool_available: true,
+            retries: 0, max_retries: 1, mode: .AuditWarn,
+        }) == .WarnTraceUnavailable
+        for ev in bad {
+            assert decide_tool_verify(VerifyFacts {
+                obligation: ob, evidence: ev, tool_available: true,
+                retries: 0, max_retries: 1, mode: .AuditWarn,
+            }) == .Warn
+        }
+    }
+}
+
+test "tool verify enforce catches Runpod auth blocker, theater search, and fabricated claims" {
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .ExternalAuthBlocker, evidence: .Missing, tool_available: true,
+        retries: 0, max_retries: 1, mode: .Enforce,
+    }) == .RetryRequireTool
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .ExternalAuthBlocker, evidence: .Missing, tool_available: true,
+        retries: 1, max_retries: 1, mode: .Enforce,
+    }) == .EscalateHuman
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .ExternalAuthBlocker, evidence: .Missing, tool_available: false,
+        retries: 0, max_retries: 1, mode: .Enforce,
+    }) == .BlockNoTool
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .NewExternalEndpoint, evidence: .UnmatchedSource, tool_available: true,
+        retries: 0, max_retries: 1, mode: .Enforce,
+    }) == .RetryRequireTool
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .ClaimedCommand, evidence: .Missing, tool_available: true,
+        retries: 0, max_retries: 1, mode: .Enforce,
+    }) == .RetryRequireTool
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .ClaimedCommand, evidence: .StaleBeforeEdit, tool_available: true,
+        retries: 1, max_retries: 1, mode: .Enforce,
+    }) == .RejectFabricated
+    assert decide_tool_verify(VerifyFacts {
+        obligation: .ReviewerDiffInspection, evidence: .TraceUnavailable, tool_available: true,
+        retries: 0, max_retries: 1, mode: .Enforce,
+    }) == .BlockNoTrace
+}
+
+test "audit step summary precedence" {
+    assert audit_step_summary(0, 0, 0, 0) == .Clean
+    assert audit_step_summary(4, 0, 0, 0) == .Clean
+    assert audit_step_summary(4, 2, 0, 0) == .Warnings
+    assert audit_step_summary(4, 2, 1, 0) == .TraceUnavailable
+    assert audit_step_summary(4, 2, 1, 1) == .Blocked
+}

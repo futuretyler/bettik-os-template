@@ -27,7 +27,8 @@ Package {
         "snapshot_github_identity", "snapshot_checkout_ready", "snapshot_run_authorized",
         "snapshot_fast_path", "snapshot_base_check", "snapshot_publish_action",
         "machine_limits_valid", "machine_preflight_state", "machine_preflight_workers",
-        "cache_path_eligible", "cache_entry_protection", "decide_cache_clean"
+        "cache_path_eligible", "cache_entry_protection", "decide_cache_clean",
+        "decide_tool_verify", "audit_step_summary"
     ] }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -164,7 +164,7 @@ test('only an explicit build writes the cache, and changed rules cannot use a st
     const build = run();
     assert.equal(build.status, 0, build.stderr);
     assert.equal(run('--check').status, 0);
-    for (const name of ['engine.blood', 'execution.blood', 'delivery.blood', 'evaluation.blood', 'outcomes.blood', 'reviews.blood', 'launch.blood', 'learning.blood', 'github.blood', 'governance.blood', 'snapshot.blood', 'machine.blood']) {
+    for (const name of ['engine.blood', 'execution.blood', 'delivery.blood', 'evaluation.blood', 'outcomes.blood', 'reviews.blood', 'launch.blood', 'learning.blood', 'github.blood', 'governance.blood', 'snapshot.blood', 'machine.blood', 'tool_verify.blood']) {
         appendFileSync(join(dir, name), '\n// changed\n');
         assert.equal(run('--check').status, 1, name);
         assert.equal(run().status, 0);

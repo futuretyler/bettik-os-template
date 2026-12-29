@@ -931,3 +931,38 @@ pub fn decide_cache_clean_binding(path_eligible: bool, has_confirm: bool, confir
         .DenyIdleCheckFailed => 5, .DenyInUse => 6, .DenyProtectedAfterRecheck => 7, .DenyChangedDuringRemove => 8,
     }
 }
+
+const TOOL_OBLIGATIONS: [ToolObligation; 6] = [
+    .ReviewerDiffInspection, .ClaimedCommand, .PostEditVerification,
+    .TaskFileCoverage, .NewExternalEndpoint, .ExternalAuthBlocker,
+]
+
+const RECEIPT_EVIDENCES: [ReceiptEvidence; 6] = [
+    .TraceUnavailable, .Missing, .Failed, .UnmatchedSource, .StaleBeforeEdit, .MatchedAuthoritative,
+]
+
+const VERIFY_MODES: [VerifyMode; 2] = [.AuditWarn, .Enforce]
+
+@export("decide_tool_verify")
+pub fn decide_tool_verify_binding(obligation: u32, evidence: u32, tool_available: bool,
+                                  retries: u32, max_retries: u32, mode: u32) -> i32 {
+    let facts = VerifyFacts {
+        obligation: TOOL_OBLIGATIONS[obligation.to_u64()],
+        evidence: RECEIPT_EVIDENCES[evidence.to_u64()],
+        tool_available,
+        retries,
+        max_retries,
+        mode: VERIFY_MODES[mode.to_u64()],
+    }
+    match decide_tool_verify(facts) {
+        .Pass => 0, .Warn => 1, .WarnTraceUnavailable => 2, .RetryRequireTool => 3,
+        .RejectFabricated => 4, .BlockNoTool => 5, .BlockNoTrace => 6, .EscalateHuman => 7,
+    }
+}
+
+@export("audit_step_summary")
+pub fn audit_step_summary_binding(total_checks: u32, warnings: u32, trace_unavailable: u32, blocking: u32) -> i32 {
+    match audit_step_summary(total_checks, warnings, trace_unavailable, blocking) {
+        .Clean => 0, .Warnings => 1, .TraceUnavailable => 2, .Blocked => 3,
+    }
+}

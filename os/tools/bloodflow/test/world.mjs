@@ -15,6 +15,7 @@ export const origin = join(root, 'origin.git'), checkout = join(root, 'demo'), p
 export const env = {
     ...process.env, WORLD: root, PATH: `${join(root, 'bin')}${delimiter}${process.env.PATH}`, POLL_SECONDS: '0.05', MINUTE_SECONDS: '0.1',
     PERSONAL_HOME: join(root, 'workspace'), PERSONAL_BLOODFLOW_HOME: join(root, 'flows'), T3CODE_CLI_PATH: '/usr/bin/false',
+    T3_STATE_DB: join(root, 't3-state.sqlite'),
 };
 after(() => rmSync(root, { recursive: true, force: true }));
 

@@ -1,0 +1,142 @@
+/// Deterministic policy for tool-call and evidence verification across agent steps.
+/// Pure decision model (`caps: []`): the host extracts ground-truth runtime tool
+/// receipts and diff/output obligations and passes only typed enums, flags and counts.
+namespace decision
+
+@derive(Copy, Eq, Hash)
+pub enum ToolObligation {
+    ReviewerDiffInspection,
+    ClaimedCommand,
+    PostEditVerification,
+    TaskFileCoverage,
+    NewExternalEndpoint,
+    ExternalAuthBlocker,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ReceiptEvidence {
+    TraceUnavailable,
+    Missing,
+    Failed,
+    UnmatchedSource,
+    StaleBeforeEdit,
+    MatchedAuthoritative,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum VerifyMode {
+    AuditWarn,
+    Enforce,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum VerifyAction {
+    Pass,
+    Warn,
+    WarnTraceUnavailable,
+    RetryRequireTool,
+    RejectFabricated,
+    BlockNoTool,
+    BlockNoTrace,
+    EscalateHuman,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AuditStatus {
+    Clean,
+    Warnings,
+    TraceUnavailable,
+    Blocked,
+}
+
+@derive(Copy, Eq)
+pub struct VerifyFacts {
+    obligation: ToolObligation,
+    evidence: ReceiptEvidence,
+    tool_available: bool,
+    retries: u32,
+    max_retries: u32,
+    mode: VerifyMode,
+}
+
+/// Evaluate one tool-verification obligation against host-observed runtime receipts.
+pub fn decide_tool_verify(facts: VerifyFacts) -> VerifyAction {
+    if facts.evidence == .MatchedAuthoritative {
+        return .Pass
+    }
+    if facts.evidence == .TraceUnavailable {
+        return match facts.mode {
+            .AuditWarn => .WarnTraceUnavailable,
+            .Enforce => .BlockNoTrace,
+        }
+    }
+    if facts.mode == .AuditWarn {
+        return .Warn
+    }
+    // Enforce mode: typed, bounded policy per obligation class.
+    match facts.obligation {
+        .ClaimedCommand => {
+            if facts.retries < facts.max_retries {
+                .RetryRequireTool
+            } else {
+                .RejectFabricated
+            }
+        }
+        .NewExternalEndpoint => {
+            if !facts.tool_available {
+                .BlockNoTool
+            } else if facts.retries < facts.max_retries {
+                .RetryRequireTool
+            } else {
+                .EscalateHuman
+            }
+        }
+        .ExternalAuthBlocker => {
+            if !facts.tool_available {
+                .BlockNoTool
+            } else if facts.retries < facts.max_retries {
+                .RetryRequireTool
+            } else {
+                .EscalateHuman
+            }
+        }
+        .ReviewerDiffInspection => {
+            if facts.retries < facts.max_retries {
+                .RetryRequireTool
+            } else {
+                .EscalateHuman
+            }
+        }
+        .PostEditVerification => {
+            if facts.retries < facts.max_retries {
+                .RetryRequireTool
+            } else {
+                .EscalateHuman
+            }
+        }
+        .TaskFileCoverage => {
+            if facts.retries < facts.max_retries {
+                .RetryRequireTool
+            } else {
+                .Warn
+            }
+        }
+    }
+}
+
+/// Aggregate step-level audit status from obligation counts.
+pub fn audit_step_summary(total_checks: u32, warnings: u32, trace_unavailable: u32, blocking: u32) -> AuditStatus {
+    if blocking > 0 {
+        return .Blocked
+    }
+    if trace_unavailable > 0 {
+        return .TraceUnavailable
+    }
+    if warnings > 0 {
+        return .Warnings
+    }
+    if total_checks == 0 {
+        return .Clean
+    }
+    .Clean
+}

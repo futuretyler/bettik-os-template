@@ -1,0 +1,128 @@
+namespace decision
+
+// Bounded state-space model checking for tool-call verification across AuditWarn and Enforce modes:
+// verifies zero silent trace_unavailable passes, zero fabricated proof acceptances,
+// no premature human escalation on unverified external auth blockers, and bounded retries.
+
+@derive(Copy, Eq, Hash)
+struct ToolVerifyWorld {
+    obligation: ToolObligation = .ExternalAuthBlocker
+    evidence: ReceiptEvidence = .Missing
+    tool_available: bool = true
+    retries: u32 = 0
+    mode: VerifyMode = .Enforce
+    terminal: bool = false
+    accepted: bool = false
+    violated_silent_trace_pass: bool = false
+    violated_accepted_unverified: bool = false
+    violated_premature_auth_escalation: bool = false
+    violated_audit_warn_blocked: bool = false
+}
+
+@derive(Copy)
+enum ToolVerifyMove {
+    SelectMode(VerifyMode),
+    SelectObligation(ToolObligation),
+    ToggleToolAvailable,
+    ObserveEvidence(ReceiptEvidence),
+    Evaluate,
+}
+
+struct ToolVerifyModel {}
+
+impl verify.Model<ToolVerifyWorld, ToolVerifyMove> for ToolVerifyModel {
+    fn init(_m: Self, mut init: Vec<ToolVerifyWorld>) {
+        init.push(ToolVerifyWorld {})
+    }
+
+    fn actions(_m: Self, s: ToolVerifyWorld, mut out: Vec<ToolVerifyMove>) {
+        if s.terminal { return }
+        if s.retries == 0 {
+            out.push(.SelectMode(.AuditWarn))
+            out.push(.SelectMode(.Enforce))
+            out.push(.SelectObligation(.ClaimedCommand))
+            out.push(.SelectObligation(.ExternalAuthBlocker))
+            out.push(.SelectObligation(.NewExternalEndpoint))
+            out.push(.SelectObligation(.ReviewerDiffInspection))
+            out.push(.ToggleToolAvailable)
+            out.push(.ObserveEvidence(.TraceUnavailable))
+            out.push(.ObserveEvidence(.UnmatchedSource))
+            out.push(.ObserveEvidence(.StaleBeforeEdit))
+            out.push(.ObserveEvidence(.Missing))
+        } else {
+            out.push(.ObserveEvidence(.MatchedAuthoritative))
+            out.push(.ObserveEvidence(.UnmatchedSource))
+        }
+        out.push(.Evaluate)
+    }
+
+    fn step(_m: Self, s: ToolVerifyWorld, mv: ToolVerifyMove) -> Option<ToolVerifyWorld> {
+        let next = s
+        match mv {
+            .SelectMode(mode) => { next.mode = mode },
+            .SelectObligation(ob) => { next.obligation = ob },
+            .ToggleToolAvailable => { next.tool_available = !s.tool_available },
+            .ObserveEvidence(ev) => { next.evidence = ev },
+            .Evaluate => {
+                let decision = decide_tool_verify(VerifyFacts {
+                    obligation: s.obligation,
+                    evidence: s.evidence,
+                    tool_available: s.tool_available,
+                    retries: s.retries,
+                    max_retries: 1,
+                    mode: s.mode,
+                })
+                match decision {
+                    .Pass => {
+                        if s.evidence == .TraceUnavailable { next.violated_silent_trace_pass = true }
+                        if s.evidence != .MatchedAuthoritative { next.violated_accepted_unverified = true }
+                        next.accepted = true
+                        next.terminal = true
+                    },
+                    .Warn | .WarnTraceUnavailable => {
+                        next.terminal = true
+                    },
+                    .RetryRequireTool => {
+                        if s.mode == .AuditWarn { next.violated_audit_warn_blocked = true }
+                        next.retries = s.retries + 1
+                    },
+                    .EscalateHuman => {
+                        if s.mode == .AuditWarn { next.violated_audit_warn_blocked = true }
+                        if s.obligation == .ExternalAuthBlocker && s.tool_available && s.retries == 0 && s.evidence != .MatchedAuthoritative {
+                            next.violated_premature_auth_escalation = true
+                        }
+                        next.terminal = true
+                    },
+                    .RejectFabricated | .BlockNoTool | .BlockNoTrace => {
+                        if s.mode == .AuditWarn { next.violated_audit_warn_blocked = true }
+                        next.terminal = true
+                    },
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: ToolVerifyWorld, mut broken: Vec<verify.FailureId>) {
+        if s.violated_silent_trace_pass { broken.push(verify.FailureId.invariant("tool_verify", .Custom("silent_trace_pass"))) }
+        if s.violated_accepted_unverified { broken.push(verify.FailureId.invariant("tool_verify", .Custom("accepted_unverified"))) }
+        if s.violated_premature_auth_escalation { broken.push(verify.FailureId.invariant("tool_verify", .Custom("premature_auth_escalation"))) }
+        if s.violated_audit_warn_blocked { broken.push(verify.FailureId.invariant("tool_verify", .Custom("audit_warn_blocked"))) }
+        if s.retries > 1 { broken.push(verify.FailureId.invariant("tool_verify", .Custom("unbounded_retries"))) }
+    }
+}
+
+test "tool verify model proves bounded retries, zero silent trace pass, and no premature auth escalation" {
+    let graph = verify.spec<ToolVerifyModel, ToolVerifyWorld, ToolVerifyMove>(ToolVerifyModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    let saw_retry_then_pass = false
+    let saw_audit_warn_terminal = false
+    for i in 0..graph.space.states_len() {
+        if graph.space.get_cloned(i) is .Some(s) {
+            if s.retries == 1 && s.accepted { saw_retry_then_pass = true }
+            if s.mode == .AuditWarn && s.terminal && !s.accepted { saw_audit_warn_terminal = true }
+        }
+    }
+    assert saw_retry_then_pass
+    assert saw_audit_warn_terminal
+}

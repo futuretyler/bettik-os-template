@@ -118,9 +118,11 @@ fn work(input: Input, mut f: flow.Flow) -> Output fails { flow.Stop, project.Blo
     } else {
         ""
     }
+    let audit_payload = "{\"answer\":${std.json.encode(review)}}"
+    let audit_md = project.audit_step(mut f, "audit-review", "task_reviewer", session.clone(), it.checkout.clone(), head.clone(), head.clone(), audit_payload)?
     let path = project.report_path(f, it, "task-review", title)
     let header = "# Task review: ${title}\n\n- Verdict: ${if reason == "" { "pass" } else { "flag. ${reason}" }}\n- Reviewed at: `${head}` of ${it.base}\n- Model: ${model}\n- Run: `${f.run.id}`\n- Session: `${session}`"
-    f.write("write-report", path, report(header, review.checks, errors))?
+    f.write("write-report", path, report(header, review.checks, errors, audit_md))?
 
     if reason != "" {
         return finish(mut f, .Flag, it.name, title, reason, open.map { check => "- ${project.wire(check.id)}: ${project.wire(check.result)}. ${check.summary.trim()}" }, path, "")?
@@ -218,7 +220,7 @@ fn pull_fault(mut f: flow.Flow, it: project.Project, ref: str) -> str fails { fl
 
 fn has_break(text: str) -> bool { text.trim().contains("\n") || text.trim().contains("\r") }
 
-fn report(header: str, checks: Vec<Check>, errors: Vec<str>) -> str {
+fn report(header: str, checks: Vec<Check>, errors: Vec<str>, audit: str) -> str {
     let parts: Vec<str> = [header.clone()]
     for check in checks {
         parts.push("## ${heading(check.id)}: ${project.wire(check.result)}\n\n${check.summary.trim()}")
@@ -229,6 +231,7 @@ fn report(header: str, checks: Vec<Check>, errors: Vec<str>) -> str {
         }
     }
     parts.push(if errors.is_empty() { "Code found each file at the commit, and each pull request in the state that is given here." } else { "## Refused by code\n\n${project.bullets(errors)}" })
+    if audit.trim() != "" { parts.push(audit.trim()) }
     "${std.text.join(parts.map { part => secrets.remove(part) }, "\n\n")}\n"
 }
 

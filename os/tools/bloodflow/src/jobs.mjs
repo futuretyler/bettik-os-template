@@ -19,14 +19,23 @@ export function isProcess(pid, words) {
     return spawnSync('/bin/ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout.includes(words);
 }
 
+// Whose process, or process group for a negative number, this is. Undefined when
+// there is none. EPERM means another user's: after a restart of the computer, a
+// process of the system can have the number of an old job. Probe only.
+function ownerOf(target) {
+    try { process.kill(target, 0); return 'ours'; }
+    catch (error) {
+        if (error.code === 'EPERM') return 'foreign';
+        if (error.code !== 'ESRCH') throw error;
+    }
+}
+
 // The detached shell leads a process group. If it dies first, descendants
-// can still be working. Probe only. Never signal a group with an unverified leader.
+// can still be working. Never signal a group with an unverified leader.
 function survivingGroup(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 1) return false;
-    try { process.kill(pid, 0); return false; } // a different process has this pid
-    catch (error) { if (error.code !== 'ESRCH') throw error; }
-    try { process.kill(-pid, 0); return true; }
-    catch (error) { if (error.code !== 'ESRCH') throw error; return false; }
+    if (ownerOf(pid)) return false; // a different process has this pid
+    return ownerOf(-pid) === 'ours';
 }
 
 // Observe without consuming output. A driver can die between spawning the

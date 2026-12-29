@@ -52,7 +52,7 @@ pub struct Request {
     others: Vec<str> = []
 }
 
-pub struct Done { verdict: Verdict, review: Review, session: str, model: str }
+pub struct Done { verdict: Verdict, review: Review, session: str, model: str, audit: str = "" }
 
 /// Lets an agent review the change, and a second model when the first one fails. Call `project.fetch` first: the
 /// commits must be in the checkout.
@@ -75,7 +75,16 @@ pub fn of(mut f: flow.Flow, step: str, it: project.Project, request: Request) ->
         answer = f.agent<Review>(flow.Agent { name: "${step}-fallback", role: "reviewer_fallback", ..agent })?
     }
     match answer {
-        .Done { value, session, model } => Done { verdict: verdict(value), review: value, session, model: "${model}${note}" },
+        .Done { value, session, model } => {
+            let base = if request.range != "" && request.range.contains("..") {
+                request.range.split("..")[0]
+            } else {
+                "origin/${pull.base}"
+            }
+            let payload = "{\"answer\":${std.json.encode(value)}}"
+            let audit = project.audit_step(mut f, "${step}-audit", "reviewer", session.clone(), it.checkout.clone(), base, pull.head.clone(), payload)?
+            Done { verdict: verdict(value), review: value, session, model: "${model}${note}", audit }
+        },
         .Failed { reason, .. } => fail project.Blocked { reason: "The review failed on both models. ${reason}" },
     }
 }
@@ -132,7 +141,7 @@ pub fn report(done: Done, head: str, range: str) -> str {
     ${if review.earlier.trim() == "" { "none" } else { review.earlier.trim() }}
 
     ### Checks
-    ${if review.checks.trim() == "" { "not reported" } else { review.checks.trim() }}
+    ${if review.checks.trim() == "" { "not reported" } else { review.checks.trim() }}${if done.audit.trim() == "" { "" } else { "\n\n${done.audit.trim()}" }}
     """
 }
 

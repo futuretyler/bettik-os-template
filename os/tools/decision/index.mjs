@@ -876,3 +876,36 @@ export function decideCacheClean({
         flag(gitProtectedAfter), flag(treeProtected), flag(treeChangedDuringRemove),
     ));
 }
+
+const toolObligations = [
+    'reviewer_diff_inspection', 'claimed_command', 'post_edit_verification',
+    'task_file_coverage', 'new_external_endpoint', 'external_auth_blocker',
+];
+const receiptEvidences = [
+    'trace_unavailable', 'missing', 'failed', 'unmatched_source', 'stale_before_edit', 'matched_authoritative',
+];
+const verifyModes = ['audit_warn', 'enforce'];
+const verifyActions = [
+    'pass', 'warn', 'warn_trace_unavailable', 'retry_require_tool',
+    'reject_fabricated', 'block_no_tool', 'block_no_trace', 'escalate_human',
+];
+const auditStatuses = ['clean', 'warnings', 'trace_unavailable', 'blocked'];
+
+export function decideToolVerify({
+    obligation, evidence, toolAvailable = true, retries = 0, maxRetries = 1, mode = 'audit_warn',
+}) {
+    return action(verifyActions, engine().decide_tool_verify(
+        index(toolObligations, obligation),
+        index(receiptEvidences, evidence),
+        flag(toolAvailable),
+        count(retries),
+        count(maxRetries),
+        index(verifyModes, mode),
+    ));
+}
+
+export function auditStepSummary({ totalChecks = 0, warnings = 0, traceUnavailable = 0, blocking = 0 } = {}) {
+    return action(auditStatuses, engine().audit_step_summary(
+        count(totalChecks), count(warnings), count(traceUnavailable), count(blocking),
+    ));
+}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -107,6 +107,19 @@ test('a lost read-only job releases its slot and must win it back before retry',
     assert.equal(run.output.title, 'Letters');
     assert.equal(calls('planner').length, before + 3);
     assert.equal(active(), 0);
+});
+
+test('a lost job releases its slot when a process of the system has its number', async t => {
+    env.T3CODE_THREAD_ID = 'first';
+    ok(os('create', 'museum'));
+    const lost = await interrupt(t, 'museum', 'Coins');
+    process.kill(-wrapper(lost.folder), 'SIGKILL');
+    // A restart gives old numbers to new processes. logd belongs to root, so we cannot signal it.
+    const [number] = spawnSync('/usr/bin/pgrep', ['-u', 'root', '-x', 'logd'], { encoding: 'utf8' }).stdout.split('\n');
+    assert.throws(() => process.kill(Number(number), 0), { code: 'EPERM' });
+    writeFileSync(join(lost.folder, 'pid'), number);
+    assert.equal(active(), 0);
+    ok(flows('cancel', lost.id));
 });
 
 test('a planner that survives both driver and wrapper still occupies its slot', async t => {

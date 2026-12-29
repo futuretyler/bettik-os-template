@@ -1089,6 +1089,13 @@ def main():
     command("comment", "Post one comment from stdin", "name", "number", "marker")
     command("reply", "Answer a review thread from stdin", "name", "thread", "marker").add_argument("--resolve", action="store_true")
     command("folder", "Print the folder of an agent session", "session")
+    audit = command("audit-step", "Audit one agent step's runtime tool receipts through the Blood decision engine")
+    audit.add_argument("--role-kind", choices=("builder", "reviewer", "task_reviewer"), default="builder")
+    audit.add_argument("--session", default="")
+    audit.add_argument("--repo", default="")
+    audit.add_argument("--base", default="")
+    audit.add_argument("--head", default="")
+    audit.add_argument("--mode", choices=("audit_warn", "enforce"), default="audit_warn")
     a = parser.parse_args()
 
     if a.command == "add":
@@ -1193,6 +1200,13 @@ def main():
         install(a.corrects, a.workflows_only)
     elif a.command == "folder":
         print(folder_of(a.session))
+    elif a.command == "audit-step":
+        cmd = [
+            "node", "--disable-warning=ExperimentalWarning", str(OS / "tools/home/tool_audit.mjs"),
+            "--role-kind", a.role_kind, "--session", a.session, "--repo", a.repo,
+            "--base", a.base, "--head", a.head, "--mode", a.mode,
+        ]
+        sys.stdout.write(run(cmd, stdin=sys.stdin.read()))
     else:
         it = project(a.name)
         if a.command in ("push", "open-pr", "ready-pr", "merge-pr", "comment", "reply"):

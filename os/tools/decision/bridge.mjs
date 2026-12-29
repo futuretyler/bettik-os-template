@@ -35,6 +35,8 @@ const ALLOWLIST = new Set([
     'cachePathEligible',
     'cacheEntryProtection',
     'decideCacheClean',
+    'decideToolVerify',
+    'auditStepSummary',
 ]);
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });

@@ -233,3 +233,23 @@ pub fn wire<T: std.Json>(value: T) -> str { std.json.encode(value).replace("\"",
 pub fn decoded<T: std.Json>(what: str, text: str) -> T fails { Blocked } {
     try { std.json.decode<T>(text)? } catch { bad => fail Blocked { reason: "The ${what} that os printed cannot be read: ${bad.format()}" } }
 }
+
+@derive(std.Json)
+pub struct Audit { status: str, markdown: str }
+
+/// Audits one agent step's runtime tool receipts via the Blood decision engine (shadow/audit_warn mode).
+/// Read-only and non-blocking: returns empty text if the audit helper fails.
+pub fn audit_step(mut f: flow.Flow, step: str, role_kind: str, session: str, repo: str, base: str, head: str, payload_json: str) -> str fails { flow.Stop } {
+    let res = f.command(flow.Command {
+        name: step.clone()
+        program: "os"
+        args: ["audit-step", "--role-kind", role_kind.clone(), "--session", session.clone(), "--repo", repo.clone(), "--base", base.clone(), "--head", head.clone(), "--mode", "audit_warn"]
+        stdin: payload_json.clone()
+        read_only: true
+    })?
+    if res.code != 0 { return "" }
+    match (try std.json.decode<Audit>(res.stdout)) {
+        .Ok(a) => secrets.remove(a.markdown),
+        .Err(_) => "",
+    }
+}

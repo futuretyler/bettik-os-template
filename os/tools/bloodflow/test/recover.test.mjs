@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -41,6 +42,20 @@ test('a command that was killed too is not done again without --force', async ()
     assert.equal(ok('resume', run.id, '--force').run.status, 'waiting');
     assert.equal(lines(join(folder, 'starts.txt')).length, before + 2);
     assert.deepEqual(ok('try', 'patience', '--version', '1', '--limit', '10').trials.map((trial) => trial.sameResult), [true], 'only a run that ended can be tried');
+});
+
+test('a run can go on or end when a process of the system has the number of its old job', async () => {
+    // A restart of the computer gives the old numbers to new processes. logd belongs to root, so we cannot signal it.
+    const [number] = spawnSync('/usr/bin/pgrep', ['-u', 'root', '-x', 'logd'], { encoding: 'utf8' }).stdout.split('\n');
+    assert.throws(() => process.kill(Number(number), 0), { code: 'EPERM' });
+    const before = lines(join(folder, 'starts.txt')).length;
+    const { run } = ok('run', 'patience', '--data', JSON.stringify({ folder, seconds: '3' }), '--detach');
+    while (lines(join(folder, 'starts.txt')).length === before) await delay(50);
+    spawnSync('/usr/bin/pkill', ['-9', '-f', run.id]);
+    writeFileSync(join(home, 'jobs', `${run.id}-1`, 'pid'), number);
+    const { out, error } = bloodflow('resume', run.id);
+    assert.match(out?.run.detail ?? error.message, /nobody knows whether the step was done/);
+    assert.equal(ok('cancel', run.id).run.status, 'failed');
 });
 
 test('the time that the computer sleeps does not count for a program', async (t) => {

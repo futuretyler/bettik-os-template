@@ -20,6 +20,7 @@
 | [`governance.blood`](governance.blood) | Effective pause precedence (project vs. global + exceptions), ownership claims/handoffs/takeovers, project pauses/resumes, scope changes, agent capacity limit validation, and single-project thread setup rules (reusing `engine.blood`'s `access` directly). |
 | [`snapshot.blood`](snapshot.blood) | Snapshot GitHub account/repo identity checks, checkout readiness, approved `snapshot-home` run authorization, unchanged fast-path, remote divergence protection, and pending-push crash recovery. |
 | [`machine.blood`](machine.blood) | Fleet limit validation, most-restrictive-wins disk/memory preflight worker caps, and two-step preview-to-confirm cache-cleanup safety gates. |
+| [`tool_verify.blood`](tool_verify.blood) | Tool-call and evidence verification policy (`decide_tool_verify`, `audit_step_summary`) across `AuditWarn` (shadow reporting) and `Enforce` modes for reviewer diff coverage, claimed commands, post-edit freshness, task file coverage, external endpoint provenance, and external auth blockers. |
 
 ### What remains in the host (JavaScript, Python, SQL)
 
@@ -55,6 +56,7 @@ Each domain model uses Blood's `verify` package to exhaustively explore bounded 
 | [`governance_model_tests.blood`](governance_model_tests.blood) | Multi-project ownership transfers leave one effective owner; previous owners lose authority immediately; resuming a global pause preserves individual pauses; exceptions never unlock unrelated projects; running steps finish while subsequent steps obey new governance; owners always retain `.Manage` ability to lift pauses and scope restrictions. |
 | [`snapshot_model_tests.blood`](snapshot_model_tests.blood) | Snapshot pending-push crash recovery, independent remote divergence protection, no unchanged duplicate commits, and active-approved workflow gating. |
 | [`machine_model_tests.blood`](machine_model_tests.blood) | Two-step cache cleanup binds removal strictly to the reviewed digest, idleness, Git ignore status, and TOCTOU-unchanged metadata. |
+| [`tool_verify_model_tests.blood`](tool_verify_model_tests.blood) | Bounded retries, zero silent `TraceUnavailable` passes, zero fabricated proof acceptances, `AuditWarn` non-blocking guarantee, and no premature human escalation on unverified external auth blockers. |
 
 ## Rebuilding and Testing
 

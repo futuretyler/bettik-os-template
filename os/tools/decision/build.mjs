@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 const folder = import.meta.dirname;
 const cache = join(folder, '.blood');
-const inputs = ['package.blood', 'package.lock', 'engine.blood', 'execution.blood', 'delivery.blood', 'evaluation.blood', 'outcomes.blood', 'reviews.blood', 'launch.blood', 'learning.blood', 'github.blood', 'governance.blood', 'snapshot.blood', 'machine.blood', 'bindings.blood'];
+const inputs = ['package.blood', 'package.lock', 'engine.blood', 'execution.blood', 'delivery.blood', 'evaluation.blood', 'outcomes.blood', 'reviews.blood', 'launch.blood', 'learning.blood', 'github.blood', 'governance.blood', 'snapshot.blood', 'machine.blood', 'tool_verify.blood', 'bindings.blood'];
 const digest = () => {
     const hash = createHash('sha256');
     for (const name of inputs) hash.update(readFileSync(join(folder, name))).update('\0');
@@ -70,7 +70,8 @@ const functions = ['transition', 'authorize', 'readiness', 'dispatchable', 'slot
     'snapshot_github_identity', 'snapshot_checkout_ready', 'snapshot_run_authorized',
     'snapshot_fast_path', 'snapshot_base_check', 'snapshot_publish_action',
     'machine_limits_valid', 'machine_preflight_state', 'machine_preflight_workers',
-    'cache_path_eligible', 'cache_entry_protection', 'decide_cache_clean'];
+    'cache_path_eligible', 'cache_entry_protection', 'decide_cache_clean',
+    'decide_tool_verify', 'audit_step_summary'];
 
 function instantiate(file) {
     const instance = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(file)));
