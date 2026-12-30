@@ -110,11 +110,19 @@ test('both personal clients use the local resolver only when starting a new sess
 test('personal T3 starts from the local commit without a second fetch with machine credentials', () => {
     const was = git(repo, 'remote', 'get-url', 'origin');
     const commit = git(repo, 'rev-parse', 'origin/main');
+    const trace = join(root, 'managed-t3-git.jsonl');
     git(repo, 'remote', 'set-url', 'origin', join(root, 'offline'));
     try {
-        const result = ask('t3', [], step, { threadId: 'normal', output: {} }, 0, { BLOODFLOW_RUN_ID: 'managed' });
+        const result = ask('t3', [], step, { threadId: 'normal', output: {} }, 0, {
+            BLOODFLOW_RUN_ID: 'managed', GIT_TRACE2_EVENT: trace, GIT_ALLOW_PROTOCOL: 'file',
+        });
         assert.equal(result.code, 0, result.error);
+        assert.deepEqual(result.calls.map(({ args }) => args.slice(0, 2)), [['thread', 'start']]);
         assert.deepEqual(result.got.args.slice(-5), ['--worktree', commit, '--', repo, '-']);
+        const commands = readFileSync(trace, 'utf8').trim().split('\n')
+            .map(line => JSON.parse(line)).filter(event => event.event === 'cmd_name').map(event => event.name);
+        assert.ok(commands.includes('rev-parse'), `Expected a local revision lookup: ${commands}`);
+        assert.deepEqual(commands.filter(name => ['clone', 'fetch', 'ls-remote', 'pull', 'push'].includes(name)), []);
     } finally {
         git(repo, 'remote', 'set-url', 'origin', was);
     }

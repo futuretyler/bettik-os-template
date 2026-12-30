@@ -44,7 +44,9 @@ test('a command that was killed too is not done again without --force', async ()
     assert.deepEqual(ok('try', 'patience', '--version', '1', '--limit', '10').trials.map((trial) => trial.sameResult), [true], 'only a run that ended can be tried');
 });
 
-test('a run can go on or end when a process of the system has the number of its old job', async () => {
+test('a run can go on or end when a process of the system has the number of its old job', {
+    skip: process.platform !== 'darwin' && 'Requires macOS root-owned logd',
+}, async () => {
     // A restart of the computer gives the old numbers to new processes. logd belongs to root, so we cannot signal it.
     const [number] = spawnSync('/usr/bin/pgrep', ['-u', 'root', '-x', 'logd'], { encoding: 'utf8' }).stdout.split('\n');
     assert.throws(() => process.kill(Number(number), 0), { code: 'EPERM' });

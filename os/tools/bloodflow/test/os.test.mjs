@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { add as save, checkout, commit, env, first, flows, git, github, origin, os, osWith, post, project, pullRequest, root, settings } from './world.mjs';
+import { add as save, checkout, commit, env, first, flows, ghCalls, git, gitContacts, github, origin, os, osWith, post, project, pullRequest, root, settings } from './world.mjs';
 
 const OS = fileURLToPath(new URL('../../../bin/os', import.meta.url));
 const held = (branch) => git(origin, 'for-each-ref', '--format=%(objectname)', `refs/heads/${branch}`);
@@ -26,9 +26,20 @@ test('add registers a checkout, gives it the login of the project, and refuses a
     git(root, 'init', '--quiet', folder);
     const add = () => os('add', folder), helpers = () => git(folder, 'config', '--local', '--get-all', 'credential.https://github.com.helper');
     git(folder, 'remote', 'add', 'origin', 'https://github.com/Acme-Corp/work-example.git');
+    const start = ghCalls().length, transport = gitContacts().length;
     assert.match(add().error, /is a work repository/);
+    assert.equal(existsSync(join(project, '../new-app')), false);
+    assert.equal(ghCalls().length, start, 'reject the work origin before looking up a login');
+    assert.equal(gitContacts().length, transport);
     git(folder, 'remote', 'set-url', 'origin', 'git@github.com:me/demo.git');
     assert.match(add().out, /projects\/new-app\/project\.md\n.*uses the GitHub login me\./);
+    assert.deepEqual(ghCalls().slice(start).map(({ host, args }) => [
+        host, ...args.slice(0, 2), ...(args.includes('--user') ? [args.at(-1)] : []),
+    ]), [
+        ['github.com', 'auth', 'status'],
+        ['github.com', 'auth', 'token', 'me'],
+        ['github.com', 'api', 'repos/me/demo'],
+    ], 'never request the excluded login even though gh listed it first');
     const { repo, account, base, checks } = os('project', 'new-app').out;
     assert.deepEqual([repo, account, base, checks], ['me/Demo', 'me', 'main', []], 'the login with access, and the present name');
     assert.match(helpers(), /^!GH_TOKEN=\$\(.*gh auth token --hostname github.com --user me\) .*gh auth git-credential$/m);
@@ -105,6 +116,15 @@ test('comment and reply post one time', () => {
 test('pr waits for the end of the checks of a head, and for a change', async () => {
     const { number, head } = pullRequest('wait', { 'app.txt': 'wait\n' }), pr = (...rest) => os('pr', 'demo', String(number), ...rest);
     github((state) => { state.ci = ['PENDING']; });
+    const before = github().log, transport = gitContacts().length, start = ghCalls().length;
+    const initial = pr();
+    assert.equal(initial.code, 0, initial.error);
+    assert.deepEqual([initial.out.ci, initial.out.late], ['pending', false]);
+    const reads = ghCalls().slice(start).filter(({ args }) => args[0] !== 'auth');
+    assert.deepEqual(reads.map(({ host, args }) => [host, ...args.slice(0, 2)]), [['github.com', 'api', 'graphql']]);
+    assert.equal(gitContacts().length, transport);
+    assert.deepEqual(github().log, before, 'without --until, report pending checks without polling or writing');
+
     const late = pr('--until', 'checks', '--head', head, '--minutes', '1').out;
     assert.deepEqual([late.ci, late.late], ['pending', true]);
     const same = pr('--until', 'change', '--since', late.print, '--minutes', '1').out;

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
-    add, commit, env, finding, flows, git, github, messages, os, pullRequest, reviewed, script,
+    add, commit, env, finding, flows, ghCalls, git, github, messages, os, pullRequest, reviewed, script,
 } from './world.mjs';
 
 env.T3CODE_THREAD_ID = 'primary';
@@ -285,6 +285,15 @@ test('stale reviews, reverted heads and replay trials cannot override newer evid
     assert.equal(show(taskB).reviewedHead, null);
     assert.equal(show(fixB).reviewedHead, null);
     assert.equal(reviewNeeded(prB), true);
+    const start = ghCalls().length;
+    github(state => { state.mergeStateStatus = 'CLEAN'; });
+    try {
+        assert.match(os('merge-pr', 'demo', String(prB), hB2, 'main').error, /The current commit needs a fresh review/);
+        assert.equal(github().pulls[prB - 1].state, 'OPEN');
+        assert.ok(!ghCalls().slice(start).some(({ args }) => args.includes('PUT')), 'stale approval never attempts a merge');
+    } finally {
+        github(state => { state.mergeStateStatus = 'BLOCKED'; });
+    }
     github(state => Object.assign(state.pulls[prB - 1], { state: 'MERGED', merge: hB2 }));
     assert.match(task('finish', taskB, '--proof', 'Checked.').error, /No passing review/);
     github(state => Object.assign(state.pulls[prB - 1], { state: 'OPEN', merge: null }));

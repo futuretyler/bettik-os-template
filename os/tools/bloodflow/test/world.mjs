@@ -67,6 +67,9 @@ export function script(role, ...entries) {
 export const left = () => Object.values(read('script.json')).flat().length;
 export const calls = (role) => rows('calls.jsonl').filter((call) => !role || call.role === role);
 export const messages = () => rows('messages.jsonl').map(({ text }) => text);
+export const ghCalls = () => rows('gh.jsonl');
+export const gitContacts = () => existsSync(join(root, 'git-transport.log'))
+    ? readFileSync(join(root, 'git-transport.log'), 'utf8').trimEnd().split('\n') : [];
 /** Reads GitHub, or changes it. */
 export function github(change) {
     const state = read('github.json');
@@ -123,7 +126,9 @@ git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/me/demo.git');
 const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
 writeFileSync(join(root, 'bin/git'), `#!/bin/sh
 case " $* " in
-  *' push '*|*' fetch '*|*' ls-remote '*) exec "${realGit}" -c "url.$WORLD/origin.git.insteadOf=https://github.com/me/demo.git" "$@" ;;
+  *' push '*|*' fetch '*|*' pull '*|*' ls-remote '*)
+    printf '%s\\n' "$*" >> "$WORLD/git-transport.log"
+    exec "${realGit}" -c "url.$WORLD/origin.git.insteadOf=https://github.com/me/demo.git" "$@" ;;
 esac
 exec "${realGit}" "$@"
 `, { mode: 0o755 });

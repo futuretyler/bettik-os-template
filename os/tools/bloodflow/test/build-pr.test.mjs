@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { add, calls, first, git, github, left, messages, origin, project, reviewed, root, run, script, settings } from './world.mjs';
+import { add, calls, first, ghCalls, git, gitContacts, github, left, messages, origin, project, reviewed, root, run, script, settings } from './world.mjs';
 
 add('build-pr');
 const body = '## Why\nIt was one.\n\n## Verification\n`test -f app.txt`: passed.';
@@ -53,6 +53,7 @@ test('the second model builds when the first one fails, each fault goes back to 
         { sh: "git commit --quiet --amend -m 'Say two'", answer: { body: '' } },
         { answer: { body } });
     script('reviewer', { answer: reviewed() });
+    const githubStart = ghCalls().length, transportStart = gitContacts().length, agentStart = calls().length;
     const { id, status, output } = run('build-pr', { task });
     assert.equal(status, 'completed');
 
@@ -68,6 +69,15 @@ test('the second model builds when the first one fails, each fault goes back to 
     assert.equal(git(origin, 'log', '--format=%s', `main..${head}`), 'Say two');
     assert.deepEqual([pull.title, pull.base, pull.isDraft, pull.body], ['--json: say two', 'main', false, `${body}\n\n<!-- build-pr ${id} -->\n`]);
     assert.deepEqual(github().log, ['create 1', 'ready 1', `merge 1 ${head}`], 'no comment when no point is open');
+    const contacts = ghCalls().slice(githubStart);
+    assert.deepEqual([...new Set(contacts.map(({ host }) => host))], ['github.com']);
+    const merges = contacts.filter(({ args }) => args.includes('PUT')).map(({ args }) => args.slice(0, 2));
+    assert.deepEqual(merges, [['api', 'repos/me/demo/pulls/1/merge']]);
+    const pushes = gitContacts().slice(transportStart).filter(line => line.includes(' push '));
+    assert.deepEqual(pushes.map(line => line.split(' ').at(-1)), [`${head}:refs/heads/${output.branch}`]);
+    assert.deepEqual(calls().slice(agentStart).map(({ role }) => role), [
+        'builder', 'builder_fallback', 'builder_fallback', 'builder_fallback', 'builder_fallback', 'reviewer',
+    ]);
     assert.ok(calls('reviewer')[0].prompt.includes('The file must say two.'));
     assert.match(readFileSync(output.reportPath, 'utf8'), /^# Build: demo#1 --json: say two\n[^]*## The task\n# Make it two\n[^]*## The review\n\*\*Verdict: approve\.\*\*/);
     const lines = messages().at(-1).split('\n');
