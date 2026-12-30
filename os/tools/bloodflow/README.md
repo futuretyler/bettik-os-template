@@ -12,11 +12,13 @@ A client communicates over standard input and output. A client that can start a 
 
 ## Set up bloodflow
 
-Follow the [Mac setup](../../../README.md#set-up-a-mac). A full installation builds the [Blood decision engine](../../../README.md#how-the-queue-makes-decisions) and does the following.
+Follow the [macOS Quick Start](../../../README.md#quick-start-macos). A full installation builds the [Blood decision engine](../../../README.md#how-the-queue-makes-decisions) and does the following.
 
 - It adds this workspace to T3 Code.
 - It writes `~/.bloodflow-personal/config.json` when there is none. The file says that T3 Code runs each agent and gets each message, and that `os/registry/models.json` has the model of each role.
-- It saves each changed workflow as a pending version. A shared library change affects every workflow. A person must approve even the first version. `os/bin/os install --workflows-only` skips T3 registration.
+- It saves each changed workflow as a pending version. A shared library change affects every workflow. A person must approve even the first version.
+
+`os/bin/os install --workflows-only` still stages changed workflows and creates the local config if absent, but skips both the WASM build and T3 project registration. Build the decision engine separately on a fresh checkout.
 
 You can give a role another client. `agents` holds one client for each role that a workflow names, and a role with no entry uses `default`. The `default` of `os install` finds the model in `os/registry/models.json`, so add each new role to that file:
 

@@ -6,25 +6,132 @@ A personal engineering coordination home powered by [Bloodflow](os/tools/bloodfl
 
 ## Quick start (macOS)
 
-Prerequisites: **macOS** (for launchd snapshots, `sysctl` memory pressure and `lsof` cache checks), **Git**, **Node.js 24+**, **pnpm**, **Python 3**, **GitHub CLI (`gh`)**, **Gitleaks** (for snapshots), **T3 Code**, and the **Blood compiler** (`~/.blood/bin/blood` plus `wasm-ld` via Rust or `BLOOD_WASM_LD`).
+Core setup needs **Git**, **Node.js 24+**, **pnpm**, **Python 3**, and the Blood and LLVM tools below. It does not need a GitHub login or a live T3 session.
+
+### Install Blood and the linker
+
+Use the official [Blood v0.0.22 release](https://github.com/anomalyco/blood/releases/tag/v0.0.22). Both checked-in Blood locks match that release; newer is not interchangeable (v0.0.23–v0.0.26 reject the locks at `pkg fetch`). Don't update the locks to get through setup.
+
+Download the release archive for your OS and architecture and the release's `SHA256SUMS.txt`. The macOS asset is for Apple Silicon; there is no Intel macOS archive for this release. For Linux x86-64, substitute `blood-0.0.22-linux-x86_64.tar.gz` in the first command. From the download directory, verify the selected archive before extracting it:
+
+```sh
+archive=blood-0.0.22-macos-arm64.tar.gz
+awk -v archive="$archive" '$2 == archive || $2 == "*" archive' SHA256SUMS.txt | shasum -a 256 -c -
+```
+
+Proceed only if your archive reports `OK`. Keep the whole archive together when extracting: on a fresh Blood install, extract into `~/.blood/toolchains/v0.0.22`, link `~/.blood/default` to `toolchains/v0.0.22`, and link `~/.blood/bin/blood` to `../default/blood`. If you already have Blood, select the pinned toolchain in your existing install instead of overwriting it. Bettik calls `~/.blood/bin/blood` directly; adding `blood` to `PATH` alone is not enough.
+
+Use LLVM Clang with a `wasm32` backend and LLD (`wasm-ld`). On macOS, use Homebrew `llvm` and `lld` if the system tools lack that backend (`BLOOD_CC` can point to Homebrew's `clang`). On Ubuntu 25.04 x86-64, `clang-19` and `lld-19` work with the pinned compiler; put the LLVM `bin` directory on `PATH` or select Clang via `BLOOD_CC`. For a linker not named `wasm-ld` on `PATH`, such as `wasm-ld-19`, set `BLOOD_WASM_LD` to its absolute executable path. If unset, the decision build wrapper can also find the linker bundled with an installed Rust toolchain via `~/.cargo/bin/rustc --print target-libdir` (look in `../bin/gcc-ld/wasm-ld` relative to that lib directory).
+
+### Preflight before installing
+
+From the checkout root, run this read-only check. It checks `BLOOD_WASM_LD` if set; otherwise it looks for the decision builder's Rust-bundled linker, then for `wasm-ld` on `PATH`. For other linker locations, set `BLOOD_WASM_LD` to the executable path. The probe does not compile or validate linker compatibility.
+
+```sh
+(
+    preflight_rc=0
+    blood="$HOME/.blood/bin/blood"
+    if [ ! -f "$blood" ] || [ ! -x "$blood" ]; then
+        printf 'Missing Blood compiler at %s\n' "$blood"
+        preflight_rc=1
+    elif version=$("$blood" --version); then
+        case "$version" in
+            "blood 0.0.22"|"blood 0.0.22 "*) ;;
+            *) printf 'Wrong Blood version: %s (need v0.0.22)\n' "$version"; preflight_rc=1 ;;
+        esac
+    else
+        printf 'Cannot run Blood compiler at %s\n' "$blood"
+        preflight_rc=1
+    fi
+
+    linker=${BLOOD_WASM_LD:-wasm-ld}
+    rustc="$HOME/.cargo/bin/rustc"
+    if [ -z "${BLOOD_WASM_LD:-}" ] && [ -x "$rustc" ] &&
+       target_libdir=$(cd os/tools/decision && RUSTUP_AUTO_INSTALL=0 "$rustc" --print target-libdir 2>/dev/null) &&
+       [ -n "$target_libdir" ] && [ -x "$target_libdir/../bin/gcc-ld/wasm-ld" ]; then
+        linker="$target_libdir/../bin/gcc-ld/wasm-ld"
+    fi
+    linker_path=$(command -v "$linker") || linker_path=
+    if [ ! -f "$linker_path" ] || [ ! -x "$linker_path" ]; then
+        printf 'Missing WebAssembly linker: %s (set BLOOD_WASM_LD)\n' "$linker"
+        preflight_rc=1
+    fi
+
+    if [ ! -r os/registry/models.json ]; then
+        printf 'Missing model registry: os/registry/models.json\n'
+        preflight_rc=1
+    fi
+
+    python3 -B - <<'PY' || preflight_rc=1
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "os/tools/home")
+from home_config import config_path, load
+
+root = Path.cwd()
+try:
+    if config_path(root, root) is None:
+        print("No fleet/home.json; using local defaults.")
+    snapshot = load(root, root).snapshot
+except ValueError as error:
+    sys.exit(str(error))
+print("Snapshot settings present (local only)." if snapshot else "Snapshots not configured (optional).")
+PY
+    exit "$preflight_rc"
+)
+```
+
+### Set up the checkout
+
+Start with the optional, gitignored local settings. This leaves an existing `fleet/home.json` alone. Review the model assignments in the tracked `os/registry/models.json` before staging workflows.
 
 ```sh
 export BETTIK_HOME=~/Dev/bettik-os
 cd "$BETTIK_HOME"
+test -e fleet/home.json || cp fleet/home.example.json fleet/home.json
+```
 
-# 1. Configure optional work-account boundaries and private snapshot target (gitignored)
-cp fleet/home.example.json fleet/home.json
+Fetch the locked dependencies:
 
-# 2. Review model assignments for each agent role
-# Edit os/registry/models.json (initialized from os/registry/models.example.json)
-
-# 3. Fetch Blood dependencies, install dashboard deps, build WASM and register workflows
+```sh
 (cd os/tools/bloodflow/lib && ~/.blood/bin/blood pkg fetch)
 (cd os/tools/decision && ~/.blood/bin/blood pkg fetch)
 pnpm --dir os/tools/workflow-tui install --frozen-lockfile
+```
+
+For local setup without T3 registration, build and check WASM explicitly, then stage workflows:
+
+```sh
+node os/tools/decision/build.mjs
+node os/tools/decision/build.mjs --check
+"$BETTIK_HOME/os/bin/os" install --workflows-only
+```
+
+This stages pending workflow versions without approving or running them.
+
+### Smoke-test a notes-only workflow
+
+After building WASM and fetching the locked Blood packages, run this from the root of a disposable checkout in a credential-free environment:
+
+```sh
+GIT_ALLOW_PROTOCOL=file node --test --test-name-pattern='^a notes-only project can plan research without a repository or GitHub$' os/tools/bloodflow/test/plan-delivery.test.mjs
+```
+
+Expect one passing test (exit 0). It runs `plan-delivery` for a temporary notes-only project and checks for a completed run and a report under `projects/research/reports/`. It uses a stand-in agent and message client: no real GitHub calls, provider credentials, or T3 CLI adapter. It does not use your project's notes or approve any versions in your regular database.
+
+### Connect live services
+
+For live T3 use, install T3 Code and make its CLI available at `~/.t3/bin/t3` or set `T3CODE_CLI_PATH`. Use the full install instead of the local-only commands above; it builds WASM, attempts T3 project registration, and stages the workflows:
+
+```sh
 "$BETTIK_HOME/os/bin/os" install
 "$BETTIK_HOME/os/bin/os" doctor --full
 ```
+
+`doctor --full` is a local check: it loads the built WASM and checks paths, configuration, the database and workflow versions. It expects `gh` on `PATH`, but doesn't test GitHub authentication or permissions, T3 registration or provider/model availability, snapshot publishing, or whether the compiler and linker can rebuild WASM.
+
+Registered GitHub workflows need authenticated `gh` and the correct repository/account permissions. Registered builds also need `/bin/zsh` and the repository's configured build tools. Snapshot publishing is separate: it needs its own private GitHub destination, an authenticated `gh` and Gitleaks; hourly scheduling uses launchd on macOS. The Mac machine checks below use macOS-specific probes.
 
 Optional `fleet/home.json` fields:
 - `workAccounts`: GitHub orgs or usernames that personal commands must never touch.
