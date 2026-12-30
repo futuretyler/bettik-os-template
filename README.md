@@ -25,7 +25,7 @@ Use LLVM Clang with a `wasm32` backend and LLD (`wasm-ld`). On macOS, use Homebr
 
 ### Preflight before installing
 
-From the checkout root, run this read-only check. It checks the explicit linker or `wasm-ld` on `PATH`, not every linker Blood can discover. For a Rust or other off-PATH linker, set `BLOOD_WASM_LD` as above to check that executable. The probe does not compile or validate linker compatibility.
+From the checkout root, run this read-only check. It checks `BLOOD_WASM_LD` if set; otherwise it looks for the decision builder's Rust-bundled linker, then for `wasm-ld` on `PATH`. For other linker locations, set `BLOOD_WASM_LD` to the executable path. The probe does not compile or validate linker compatibility.
 
 ```sh
 (
@@ -45,6 +45,12 @@ From the checkout root, run this read-only check. It checks the explicit linker 
     fi
 
     linker=${BLOOD_WASM_LD:-wasm-ld}
+    rustc="$HOME/.cargo/bin/rustc"
+    if [ -z "${BLOOD_WASM_LD:-}" ] && [ -x "$rustc" ] &&
+       target_libdir=$(cd os/tools/decision && RUSTUP_AUTO_INSTALL=0 "$rustc" --print target-libdir 2>/dev/null) &&
+       [ -n "$target_libdir" ] && [ -x "$target_libdir/../bin/gcc-ld/wasm-ld" ]; then
+        linker="$target_libdir/../bin/gcc-ld/wasm-ld"
+    fi
     linker_path=$(command -v "$linker") || linker_path=
     if [ ! -f "$linker_path" ] || [ ! -x "$linker_path" ]; then
         printf 'Missing WebAssembly linker: %s (set BLOOD_WASM_LD)\n' "$linker"
@@ -102,7 +108,19 @@ node os/tools/decision/build.mjs --check
 "$BETTIK_HOME/os/bin/os" install --workflows-only
 ```
 
-This stages pending workflow versions without approving or running them. `plan-delivery` needs only project notes, not a registered GitHub checkout. Running it still needs an agent and message client: use live T3 for normal use or a fake T3 CLI via `T3CODE_CLI_PATH` in a disposable, credential-free fixture.
+This stages pending workflow versions without approving or running them.
+
+### Smoke-test a notes-only workflow
+
+After building WASM and fetching the locked Blood packages, run this from the root of a disposable checkout in a credential-free environment:
+
+```sh
+GIT_ALLOW_PROTOCOL=file node --test --test-name-pattern='^a notes-only project can plan research without a repository or GitHub$' os/tools/bloodflow/test/plan-delivery.test.mjs
+```
+
+Expect one passing test (exit 0). It runs `plan-delivery` for a temporary notes-only project and checks for a completed run and a report under `projects/research/reports/`. It uses a stand-in agent and message client: no real GitHub calls, provider credentials, or T3 CLI adapter. It does not use your project's notes or approve any versions in your regular database.
+
+### Connect live services
 
 For live T3 use, install T3 Code and make its CLI available at `~/.t3/bin/t3` or set `T3CODE_CLI_PATH`. Use the full install instead of the local-only commands above; it builds WASM, attempts T3 project registration, and stages the workflows:
 
