@@ -4,6 +4,7 @@ import json
 import subprocess
 from pathlib import Path
 
+_NODE = Path(__file__).resolve().with_name("node.sh")
 _BRIDGE = Path(__file__).resolve().parents[1] / "decision/bridge.mjs"
 _PROC = None
 
@@ -29,7 +30,7 @@ def _ensure():
     if _PROC is not None and _PROC.poll() is None:
         return _PROC
     _PROC = subprocess.Popen(
-        ["node", "--disable-warning=ExperimentalWarning", str(_BRIDGE)],
+        [str(_NODE), "--disable-warning=ExperimentalWarning", str(_BRIDGE)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

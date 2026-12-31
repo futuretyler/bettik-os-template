@@ -7,4 +7,4 @@ BLOODFLOW_HOME="${PERSONAL_BLOODFLOW_HOME:-$HOME/.bloodflow-personal}" # The fir
 # Another bloodflow can be the one on the PATH, so the next commands in an answer have the path of this one.
 BLOODFLOW_PROGRAM="$here/bin/bloodflow"
 export PATH BLOODFLOW_HOME BLOODFLOW_PROGRAM
-exec node --disable-warning=ExperimentalWarning "$here/tools/home/bloodflow.mjs" "$@"
+exec "$here/tools/home/node.sh" --disable-warning=ExperimentalWarning "$here/tools/home/bloodflow.mjs" "$@"

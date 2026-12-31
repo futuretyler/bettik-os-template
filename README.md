@@ -6,31 +6,35 @@ A personal engineering coordination home powered by [Bloodflow](os/tools/bloodfl
 
 ## Quick start (macOS)
 
+On Ubuntu, use the [Ubuntu quick start](#quick-start-ubuntu) instead.
+
 Core setup needs **Git**, **Node.js 24+**, **pnpm**, **Python 3**, and the Blood and LLVM tools below. It does not need a GitHub login or a live T3 session.
 
 ### Install Blood and the linker
 
 Use the official [Blood v0.0.22 release](https://github.com/anomalyco/blood/releases/tag/v0.0.22). Both checked-in Blood locks match that release; newer is not interchangeable (v0.0.23–v0.0.26 reject the locks at `pkg fetch`). Don't update the locks to get through setup.
 
-Download the release archive for your OS and architecture and the release's `SHA256SUMS.txt`. The macOS asset is for Apple Silicon; there is no Intel macOS archive for this release. For Linux x86-64, substitute `blood-0.0.22-linux-x86_64.tar.gz` in the first command. From the download directory, verify the selected archive before extracting it:
+Download the release archive for your OS and architecture and the release's `SHA256SUMS.txt`. The macOS asset is for Apple Silicon; there is no Intel macOS archive for this release. From the download directory, verify the selected archive before extracting it:
 
 ```sh
 archive=blood-0.0.22-macos-arm64.tar.gz
 awk -v archive="$archive" '$2 == archive || $2 == "*" archive' SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
-Proceed only if your archive reports `OK`. Keep the whole archive together when extracting: on a fresh Blood install, extract into `~/.blood/toolchains/v0.0.22`, link `~/.blood/default` to `toolchains/v0.0.22`, and link `~/.blood/bin/blood` to `../default/blood`. If you already have Blood, select the pinned toolchain in your existing install instead of overwriting it. Bettik calls `~/.blood/bin/blood` directly; adding `blood` to `PATH` alone is not enough.
+Proceed only if your archive reports `OK`. Keep the whole archive together when extracting: on a fresh Blood install, extract into `~/.blood/toolchains/v0.0.22`, link `~/.blood/default` to `toolchains/v0.0.22`, and link `~/.blood/bin/blood` to `../default/blood`. If you already have Blood, select the pinned toolchain in your existing install instead of overwriting it. Bettik calls `~/.blood/bin/blood` directly; adding `blood` to `PATH` alone is not enough. For a compiler in another place, set `BETTIK_BLOOD` to its absolute path.
 
-Use LLVM Clang with a `wasm32` backend and LLD (`wasm-ld`). On macOS, use Homebrew `llvm` and `lld` if the system tools lack that backend (`BLOOD_CC` can point to Homebrew's `clang`). On Ubuntu 25.04 x86-64, `clang-19` and `lld-19` work with the pinned compiler; put the LLVM `bin` directory on `PATH` or select Clang via `BLOOD_CC`. For a linker not named `wasm-ld` on `PATH`, such as `wasm-ld-19`, set `BLOOD_WASM_LD` to its absolute executable path. If unset, the decision build wrapper can also find the linker bundled with an installed Rust toolchain via `~/.cargo/bin/rustc --print target-libdir` (look in `../bin/gcc-ld/wasm-ld` relative to that lib directory).
+Use LLVM Clang with a `wasm32` backend and LLD (`wasm-ld`). On macOS, use Homebrew `llvm` and `lld` if the system tools lack that backend (`BLOOD_CC` can point to Homebrew's `clang`). Blood also finds versioned names on `PATH`, such as `clang-19` and `wasm-ld-19`. For a linker elsewhere, set `BLOOD_WASM_LD` to its absolute executable path. If unset, the decision build wrapper can also find the linker bundled with an installed Rust toolchain via `~/.cargo/bin/rustc --print target-libdir` (look in `../bin/gcc-ld/wasm-ld` relative to that lib directory).
 
 ### Preflight before installing
 
-From the checkout root, run this read-only check. It checks `BLOOD_WASM_LD` if set; otherwise it looks for the decision builder's Rust-bundled linker, then for `wasm-ld` on `PATH`. For other linker locations, set `BLOOD_WASM_LD` to the executable path. The probe does not compile or validate linker compatibility.
+From the checkout root, run this read-only check. It checks `BLOOD_WASM_LD` if set; otherwise it looks for the decision builder's Rust-bundled linker, then for `wasm-ld` or a versioned name such as `wasm-ld-19` on `PATH`. For other linker locations, set `BLOOD_WASM_LD` to the executable path. The probe does not compile or validate linker compatibility.
 
 ```sh
 (
     preflight_rc=0
-    blood="$HOME/.blood/bin/blood"
+    os/tools/home/node.sh --version >/dev/null || preflight_rc=1
+
+    blood=${BETTIK_BLOOD:-$HOME/.blood/bin/blood}
     if [ ! -f "$blood" ] || [ ! -x "$blood" ]; then
         printf 'Missing Blood compiler at %s\n' "$blood"
         preflight_rc=1
@@ -52,6 +56,11 @@ From the checkout root, run this read-only check. It checks `BLOOD_WASM_LD` if s
         linker="$target_libdir/../bin/gcc-ld/wasm-ld"
     fi
     linker_path=$(command -v "$linker") || linker_path=
+    if [ -z "$linker_path" ] && [ -z "${BLOOD_WASM_LD:-}" ]; then
+        for version in 23 22 21 20 19 18 17 16; do
+            linker_path=$(command -v "wasm-ld-$version") && break
+        done
+    fi
     if [ ! -f "$linker_path" ] || [ ! -x "$linker_path" ]; then
         printf 'Missing WebAssembly linker: %s (set BLOOD_WASM_LD)\n' "$linker"
         preflight_rc=1
@@ -129,7 +138,7 @@ For live T3 use, install T3 Code and make its CLI available at `~/.t3/bin/t3` or
 "$BETTIK_HOME/os/bin/os" doctor --full
 ```
 
-`doctor --full` is a local check: it loads the built WASM and checks paths, configuration, the database and workflow versions. It expects `gh` on `PATH`, but doesn't test GitHub authentication or permissions, T3 registration or provider/model availability, snapshot publishing, or whether the compiler and linker can rebuild WASM.
+`doctor --full` is a local check: it loads the built WASM and checks paths, configuration, the database and workflow versions. It expects `gh` on `PATH` when a GitHub repository is registered or snapshots are configured, but doesn't test GitHub authentication or permissions, T3 registration or provider/model availability, snapshot publishing, or whether the compiler and linker can rebuild WASM.
 
 Registered GitHub workflows need authenticated `gh` and the correct repository/account permissions. Registered builds also need `/bin/zsh` and the repository's configured build tools. Snapshot publishing is separate: it needs its own private GitHub destination, an authenticated `gh` and Gitleaks; hourly scheduling uses launchd on macOS. The Mac machine checks below use macOS-specific probes.
 
@@ -137,6 +146,88 @@ Optional `fleet/home.json` fields:
 - `workAccounts`: GitHub orgs or usernames that personal commands must never touch.
 - `workFolders`: local directories (in addition to `~/.bloodflow`) blocked from personal commands.
 - `snapshot`: optional private GitHub repository identity (`account`, `userId`, `repo`, `repoId`, `branch`, `email`, `launchdLabel`) for `os snapshot`, `os commit-home` and `os push-home`. Leave `"snapshot": null` until you want private snapshot publishing.
+
+## Quick start (Ubuntu)
+
+Use Ubuntu 26.04 LTS or 24.04 LTS on x86-64. A server without a desktop is enough. Blood needs an Intel Haswell or AMD Zen processor, or a newer one.
+
+### Download
+
+These steps need a network. Only `apt-get` needs root. Run everything else as your own user.
+
+```sh
+sudo apt-get update
+sudo apt-get install --yes ca-certificates clang curl git lld python3
+```
+
+The `nodejs` package of both releases is too old. Install Node.js 24 and pnpm for your user:
+
+```sh
+mkdir -p ~/bettik-downloads ~/.local/node
+cd ~/bettik-downloads
+curl -fLO https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz
+curl -fLO https://nodejs.org/dist/v24.24.0/SHASUMS256.txt
+sha256sum --check --ignore-missing SHASUMS256.txt &&
+    tar -xzf node-v24.24.0-linux-x64.tar.gz -C ~/.local/node --strip-components=1
+export PATH="$HOME/.local/node/bin:$PATH"
+export BETTIK_NODE="$HOME/.local/node/bin/node"
+npm install --global pnpm@10
+```
+
+Install the pinned Blood release. If you already have Blood, select this toolchain in your existing install instead.
+
+```sh
+curl -fLO https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+curl -fLO https://github.com/anomalyco/blood/releases/download/v0.0.22/SHA256SUMS.txt
+mkdir -p ~/.blood/toolchains/v0.0.22 ~/.blood/bin
+sha256sum --check --ignore-missing SHA256SUMS.txt &&
+    tar -xzf blood-0.0.22-linux-x86_64.tar.gz -C ~/.blood/toolchains/v0.0.22 &&
+    ln -s toolchains/v0.0.22 ~/.blood/default &&
+    ln -s ../default/blood ~/.blood/bin/blood
+```
+
+Clone your private copy of this template and fetch the locked dependencies:
+
+```sh
+export BETTIK_HOME=~/Dev/bettik-os
+git clone YOUR_PRIVATE_REPOSITORY "$BETTIK_HOME"
+cd "$BETTIK_HOME"
+(cd os/tools/bloodflow/lib && ~/.blood/bin/blood pkg fetch)
+(cd os/tools/decision && ~/.blood/bin/blood pkg fetch)
+pnpm --dir os/tools/workflow-tui install --frozen-lockfile
+```
+
+### Install offline
+
+The remaining steps need no network. Run the [preflight](#preflight-before-installing) from the checkout root. Then build the decision engine and stage the workflows:
+
+```sh
+test -e fleet/home.json || cp fleet/home.example.json fleet/home.json
+node os/tools/decision/build.mjs
+node os/tools/decision/build.mjs --check
+os/bin/os install --workflows-only
+```
+
+The [notes-only smoke test](#smoke-test-a-notes-only-workflow) also works offline.
+
+For live T3 use, set `T3CODE_CLI_PATH` if the T3 Code CLI is not at `~/.t3/bin/t3`. Then use the full install and `doctor --full` as in [Connect live services](#connect-live-services).
+
+Registered builds run each check with `/bin/zsh -lc`. Install it with `sudo apt-get install --yes zsh` before you approve `build-pr`. On Ubuntu the machine checks below read only disk space, and the hourly snapshot job is for macOS.
+
+### Name tools and folders in other places
+
+Export these in `~/.profile` to keep them for login shells. A cron job, a service or `ssh HOST COMMAND` does not read that file, so set them there too.
+
+| Variable | Default | When to set it |
+|---|---|---|
+| `BETTIK_NODE` | The first `node` on `PATH` | Another Node comes first. nvm changes `PATH` for interactive shells only, so other programs can find an old `/usr/bin/node` |
+| `BETTIK_BLOOD` | `~/.blood/bin/blood` | Blood is in another place |
+| `BLOOD_CC`, `BLOOD_WASM_LD` | The Clang and `wasm-ld` that Blood finds, including names such as `clang-19` | You want another version, or they are not on `PATH` |
+| `T3CODE_CLI_PATH` | `~/.t3/bin/t3` | T3 Code installed its CLI in another place |
+| `PERSONAL_BLOODFLOW_HOME` | `~/.bloodflow-personal` | Your home folder is read-only, or you want the database elsewhere |
+| `XDG_CACHE_HOME` | `~/.cache` | Your home folder is read-only. Set it before `blood pkg fetch` and keep it set |
+
+Use absolute paths.
 
 ## Check this Mac
 

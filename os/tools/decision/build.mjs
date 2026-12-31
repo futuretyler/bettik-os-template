@@ -8,6 +8,9 @@ import { join } from 'node:path';
 
 const folder = import.meta.dirname;
 const cache = join(folder, '.blood');
+// BETTIK_BLOOD names a compiler in another place. Blood is never looked up on the PATH.
+export const BLOOD = process.env.BETTIK_BLOOD || join(homedir(), '.blood/bin/blood');
+export const NO_BLOOD = `Couldn't find the Blood compiler at ${BLOOD}. Install it there, or set BETTIK_BLOOD to its absolute path.`;
 const inputs = ['package.blood', 'package.lock', 'engine.blood', 'execution.blood', 'delivery.blood', 'evaluation.blood', 'outcomes.blood', 'reviews.blood', 'launch.blood', 'learning.blood', 'github.blood', 'governance.blood', 'snapshot.blood', 'machine.blood', 'tool_verify.blood', 'bindings.blood'];
 const digest = () => {
     const hash = createHash('sha256');
@@ -30,9 +33,10 @@ function build(file) {
     const dir = mkdtempSync(join(cache, 'build-'));
     try {
         const output = join(dir, 'decision.wasm');
-        const result = spawnSync(join(homedir(), '.blood/bin/blood'),
+        const result = spawnSync(BLOOD,
             ['build', 'decision', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', output],
             { cwd: folder, encoding: 'utf8', env, timeout: 120_000 });
+        if (result.error?.code === 'ENOENT') throw new Error(NO_BLOOD);
         if (result.status !== 0) {
             throw new Error('Cannot build the Blood decision engine. Check Blood and BLOOD_WASM_LD.\n' +
                 (result.error?.message ?? (result.stderr || result.stdout).trim()));

@@ -3,9 +3,15 @@
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 export PATH
+node="$here/tools/home/node.sh"
+# The Node 22 of Ubuntu has node:sqlite, but it cannot run TypeScript.
+"$node" -e 'if (!process.features.typescript) {
+    console.error(`The dashboard needs Node 24 or newer. ${process.execPath} is ${process.version}. Put Node 24 first on the PATH, or set BETTIK_NODE to its absolute path.`);
+    process.exit(1);
+}' || exit 1
 if [ ! -d "$here/tools/workflow-tui/node_modules" ]; then
     echo "The dashboard is not installed. Run: pnpm --dir '$here/tools/workflow-tui' install" >&2
     exit 1
 fi
 # A warning of Node would write over the screen.
-exec node --disable-warning=ExperimentalWarning "$here/tools/workflow-tui/src/index.ts" "$@"
+exec "$node" --disable-warning=ExperimentalWarning "$here/tools/workflow-tui/src/index.ts" "$@"

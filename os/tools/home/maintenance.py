@@ -82,12 +82,15 @@ def backup(home, storage, run):
         return {**report, "path": str(destination / stamp)}
 
 
-def health(system, storage, launcher, run, sources):
+def health(system, storage, launcher, run, sources, publishes):
     issues = []
-    for program in ("node", "git", "gh", str(Path.home() / ".blood/bin/blood"), launcher):
+    node = os.environ.get("BETTIK_NODE") or "node"
+    blood = os.environ.get("BETTIK_BLOOD") or str(Path.home() / ".blood/bin/blood")
+    # A registered GitHub repository needs gh too. The check of the projects comes first and asks for it.
+    for program in (node, "git", *(["gh"] if publishes else []), blood, launcher):
         if not shutil.which(program):
             issues.append(f"Missing program: {program}")
-    if shutil.which("node") and int(run(["node", "-p", "process.versions.node.split('.')[0]"])) < 24:
+    if shutil.which(node) and int(run([node, "-p", "process.versions.node.split('.')[0]"])) < 24:
         issues.append("The dashboard needs Node 24 or newer.")
     if not (system / "tools/workflow-tui/node_modules/tui").is_dir():
         issues.append("Install the dashboard packages with pnpm --dir os/tools/workflow-tui install.")
@@ -105,7 +108,7 @@ def health(system, storage, launcher, run, sources):
         command = client.get("command") if isinstance(client, dict) else None
         if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
             issues.append(f"Missing client for {name} in {file}.")
-        elif not shutil.which(command[0]):
+        elif not shutil.which(node if command[0] == "node" else command[0]):
             issues.append(f"Missing client program: {command[0]}")
         elif any(Path(arg).is_absolute() and not Path(arg).exists() for arg in command[1:]):
             issues.append(f"The {name} command names a missing path.")
