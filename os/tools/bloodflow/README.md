@@ -12,7 +12,7 @@ A client communicates over standard input and output. A client that can start a 
 
 ## Set up bloodflow
 
-Follow the [macOS Quick Start](../../../README.md#quick-start-macos). A full installation builds the [Blood decision engine](../../../README.md#how-the-queue-makes-decisions) and does the following.
+Follow the quick start for [macOS](../../../README.md#quick-start-macos) or [Ubuntu](../../../README.md#quick-start-ubuntu). A full installation builds the [Blood decision engine](../../../README.md#how-the-queue-makes-decisions) and does the following.
 
 - It adds this workspace to T3 Code.
 - It writes `~/.bloodflow-personal/config.json` when there is none. The file says that T3 Code runs each agent and gets each message, and that `os/registry/models.json` has the model of each role.
@@ -260,7 +260,7 @@ The personal home uses the [Blood evaluation rules](../decision/evaluation.blood
 
 Run `node os/tools/decision/build.mjs` from the home root after changing the state machine. This rebuilds the runtime shared by existing runs and new ones. Each run keeps its original workflow program.
 
-`npm --prefix os/tools/bloodflow test` runs all tests. The tests of the workflows use the real `os`, bloodflow, Blood and Git, and stand-ins for GitHub ([`test/gh.mjs`](test/gh.mjs)) and for the agents ([`test/agent.mjs`](test/agent.mjs)). [`test/world.mjs`](test/world.mjs) makes the folder that a test works in.
+`npm --prefix os/tools/bloodflow test` runs all tests. They need zsh, Gitleaks 8.19 or newer and the dashboard packages. The tests of the workflows use the real `os`, bloodflow, Blood and Git, and stand-ins for GitHub ([`test/gh.mjs`](test/gh.mjs)) and for the agents ([`test/agent.mjs`](test/agent.mjs)). [`test/world.mjs`](test/world.mjs) makes the folder that a test works in.
 
 After an update of the Blood compiler, run `blood pkg lock` in `lib/`.
 

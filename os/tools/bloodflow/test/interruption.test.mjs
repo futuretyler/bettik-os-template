@@ -109,7 +109,9 @@ test('a lost read-only job releases its slot and must win it back before retry',
     assert.equal(active(), 0);
 });
 
-test('a lost job releases its slot when a process of the system has its number', async t => {
+test('a lost job releases its slot when a process of the system has its number', {
+    skip: process.platform !== 'darwin' && 'Requires macOS root-owned logd',
+}, async t => {
     env.T3CODE_THREAD_ID = 'first';
     ok(os('create', 'museum'));
     const lost = await interrupt(t, 'museum', 'Coins');

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Coordinate personal projects and use the GitHub account of each checkout."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ NOTES = {
 # T3 Code and launchd start programs with a short PATH.
 os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 T3 = os.environ.get("T3CODE_CLI_PATH") or str(Path.home() / ".t3/bin/t3")
+NODE = str(OS / "tools/home/node.sh")
 for variable in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
     os.environ.pop(variable, None)
@@ -150,6 +152,8 @@ def github_settings(root):
 def login_of(account):
     """The Git helper for one login. `gh` alone gives the token of the login that is active on the machine."""
     gh = shutil.which("gh")
+    if not gh:
+        raise ValueError("Missing program: gh")
     return (f"!GH_TOKEN=$(env -u GH_TOKEN -u GITHUB_TOKEN {shlex.quote(gh)} auth token --hostname github.com --user {account}) "
             f'&& test -n "$GH_TOKEN" && GH_TOKEN="$GH_TOKEN" GH_HOST=github.com {shlex.quote(gh)} auth git-credential')
 
@@ -165,7 +169,7 @@ def connect(root, account):
         print(f"T3 Code now has the project {root}.")
     except (OSError, ValueError) as error:
         if "already exists" not in str(error):
-            print(f"T3 Code did not take the project {root}, and agents need it there. Later: {T3} project add {shlex.quote(str(root))}")
+            print(f"T3 Code did not take the project {root}, and agents need it there. Later: {shlex.quote(T3)} project add {shlex.quote(str(root))}")
 
 
 def slug(name):
@@ -902,15 +906,20 @@ def workflow_sources():
 
 
 def install(corrects, workflows_only):
+    # Stop here, before a long build, when Node is wrong or the home of this user is read-only.
+    run([NODE, "--version"])
+    with contextlib.suppress(OSError):
+        STORAGE.mkdir(mode=0o700, exist_ok=True)
+    if not os.access(STORAGE, os.W_OK):
+        raise ValueError(f"Cannot write to {STORAGE}. Set PERSONAL_BLOODFLOW_HOME to a folder that you can write to.")
     if not workflows_only:
-        run(["node", OS / "tools/decision/build.mjs"])
+        run([NODE, OS / "tools/decision/build.mjs"])
         connect(HOME, "")
     tool, flows = OS / "tools/bloodflow", str(OS / "bin/bloodflow")
     client = ["node", str(tool / "clients/t3.mjs")]
     models = ["--models", str(OS / "registry/models.json"), "--project", str(HOME)]
     config = STORAGE / "config.json"
     if not config.exists():
-        config.parent.mkdir(mode=0o700, exist_ok=True)
         config.write_text(json.dumps({"agents": {"default": {"command": client + models}}, "messages": {"command": client}}, indent=2) + "\n")
         print(f"Wrote {config}")
     known = {row["name"] for row in json.loads(run([flows, "list"]))["workflows"]}
@@ -926,11 +935,11 @@ def install(corrects, workflows_only):
             own = ",".join(str(row["id"]) for row in seen["corrections"] if row["id"] in corrects)
             missed -= {row["id"] for row in seen["corrections"]}
             last = json.loads(run([flows, "add", file.stem, "--file", str(file), "--description", text, *(["--corrects", own] if own else [])]))["version"]
-        note = "active" if last["active"] else f"not active. Try it, then: {flows} approve {file.stem} --version {last['number']}"
+        note = "active" if last["active"] else f"not active. Try it, then: {shlex.quote(flows)} approve {file.stem} --version {last['number']}"
         print(f"{file.stem}: version {last['number']}, {change}{note}")
     if missed:
         raise ValueError(f"No new version corrects {', '.join(map(str, sorted(missed)))}. The number is wrong, or the workflow did not change. "
-                         f"For a version that is saved already: {flows} add WORKFLOW --file FILE --corrects NUMBER")
+                         f"For a version that is saved already: {shlex.quote(flows)} add WORKFLOW --file FILE --corrects NUMBER")
 
 
 COORDINATOR = {
@@ -945,7 +954,7 @@ COORDINATOR = {
     "pause": "Pause a project or all projects", "resume": "Remove a project or global pause",
     "limit": "Set the limit on simultaneous agents",
 }
-HOME_CLI = ["node", "--disable-warning=ExperimentalWarning", str(OS / "tools/home/cli.mjs")]
+HOME_CLI = [NODE, "--disable-warning=ExperimentalWarning", str(OS / "tools/home/cli.mjs")]
 
 
 def guard(name, mode="write"):
@@ -1016,7 +1025,7 @@ def main():
     if sys.argv[1:] == ["storage"]:
         return show({"home": str(HOME), "database": str(STORAGE)})
     if len(sys.argv) > 1 and sys.argv[1] in COORDINATOR:
-        os.execvp("node", [*HOME_CLI, *sys.argv[1:]])
+        os.execv(NODE, [*HOME_CLI, *sys.argv[1:]])
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
@@ -1136,10 +1145,10 @@ def main():
     elif a.command == "doctor":
         doctor(a.full)
         if a.full:
-            run(["node", OS / "tools/decision/build.mjs", "--check"])
-            home_config.load(OS.parent, HOME)
+            run([NODE, OS / "tools/decision/build.mjs", "--check"])
+            publishes = home_config.load(OS.parent, HOME).snapshot is not None
             machine.limits(OS.parent, HOME)
-            maintenance.health(OS, STORAGE, T3, run, workflow_sources())
+            maintenance.health(OS, STORAGE, T3, run, workflow_sources(), publishes)
     elif a.command == "machine":
         for key in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
             os.environ.pop(key, None)
@@ -1202,7 +1211,7 @@ def main():
         print(folder_of(a.session))
     elif a.command == "audit-step":
         cmd = [
-            "node", "--disable-warning=ExperimentalWarning", str(OS / "tools/home/tool_audit.mjs"),
+            NODE, "--disable-warning=ExperimentalWarning", str(OS / "tools/home/tool_audit.mjs"),
             "--role-kind", a.role_kind, "--session", a.session, "--repo", a.repo,
             "--base", a.base, "--head", a.head, "--mode", a.mode,
         ]

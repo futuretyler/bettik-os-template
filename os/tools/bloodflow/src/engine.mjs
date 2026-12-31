@@ -26,6 +26,8 @@ export function readConfig(home) {
         if (!Array.isArray(client?.command) || client.command.length === 0 || client.command.some((part) => typeof part !== 'string')) {
             throw new Fault('invalid_config', `${file}: ${key}.command must be a list of texts, such as ["node", "/path/client.mjs"].`);
         }
+        // BETTIK_NODE started this program, so it runs the clients too. Another Node can be the first on the PATH.
+        if (process.env.BETTIK_NODE && client.command[0] === 'node') client.command[0] = process.execPath;
     }
     return { agents: {}, ...config, file };
 }

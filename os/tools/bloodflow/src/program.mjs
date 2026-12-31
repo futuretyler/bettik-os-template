@@ -2,21 +2,21 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BLOOD, NO_BLOOD } from '../../decision/build.mjs';
 import { Fault } from './fault.mjs';
 import { runWith } from './stdin.mjs';
 
 const LIBRARY = fileURLToPath(new URL('../lib', import.meta.url));
-const BLOOD = join(homedir(), '.blood/bin/blood');
 const ANSWER_MS = 10_000;
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 function blood(args, folder) {
     const run = spawnSync(BLOOD, args, { cwd: folder, encoding: 'utf8', timeout: 180_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
-    if (run.error?.code === 'ENOENT') throw new Fault('no_compiler', `Couldn't find the Blood compiler at ${BLOOD}.`);
+    if (run.error?.code === 'ENOENT') throw new Fault('no_compiler', NO_BLOOD);
     const said = `${run.stderr ?? ''}${run.stdout ?? ''}`.trim();
     if (run.status !== 0) throw new Fault('compile_failed', `The workflow does not compile.\n${said || `blood ${args[0]} ended with ${run.error?.message ?? run.signal}.`}`);
     return said;
