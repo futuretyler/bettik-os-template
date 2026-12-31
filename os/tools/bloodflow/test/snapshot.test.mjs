@@ -1,7 +1,7 @@
 // Git and Gitleaks are real. Only the GitHub API and transport point at a disposable repository.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,8 @@ mkdirSync(file('research'));
 mkdirSync(file('os'));
 mkdirSync(file('fleet'));
 const snapshotConfig = join(home, 'fleet/home.json');
+const commands = join(root, 'snapshot-commands.log');
+writeFileSync(commands, '');
 writeFileSync(snapshotConfig, JSON.stringify({
     homeName: 'bettik-os',
     ownerName: 'Demo Owner',
@@ -45,6 +47,7 @@ env.PATH = bin + ':' + env.PATH;
 writeFileSync(join(root, 'exclude'), '*.local-only\n');
 git(root, 'config', '--global', 'core.excludesFile', join(root, 'exclude'));
 writeFileSync(join(bin, 'gh'), `#!/bin/sh
+printf 'gh %s\\n' "$*" >> "${commands}"
 case "$*" in
   "auth token --hostname github.com --user demo-owner") echo personal-only ;;
   "api user") test "$GH_TOKEN" = personal-only || exit 1; echo '{"login":"demo-owner","id":1001}' ;;
@@ -53,6 +56,7 @@ case "$*" in
 esac
 `, { mode: 0o755 });
 writeFileSync(join(bin, 'git'), `#!/bin/sh
+printf 'git %s\\n' "$*" >> "${commands}"
 export GIT_ALLOW_PROTOCOL=file
 case " $* " in
   *" ls-remote "*)
@@ -202,14 +206,28 @@ test('private identity is mandatory even if the shell has credentials for a diff
         delete env.GH_TOKEN;
         repository();
     }
-    const prevCfg = env.PERSONAL_HOME_CONFIG;
-    env.PERSONAL_HOME_CONFIG = '';
-    try {
-        assert.match(os('snapshot').error, /Snapshot publishing is not configured/);
-        assert.match(os('snapshot', '--plist').error, /Snapshot publishing is not configured/);
-    } finally {
-        env.PERSONAL_HOME_CONFIG = prevCfg;
+});
+
+test('absent and disabled snapshot settings stop before Git, GitHub or a state write', t => {
+    const { PERSONAL_HOME_CONFIG: config, PERSONAL_BLOODFLOW_HOME: storage } = env;
+    const disabled = join(root, 'disabled-runs'), noSnapshot = join(root, 'no-snapshot.json');
+    env.PERSONAL_BLOODFLOW_HOME = disabled;
+    t.after(() => Object.assign(env, { PERSONAL_HOME_CONFIG: config, PERSONAL_BLOODFLOW_HOME: storage }));
+    const before = current(), tip = origin('rev-parse', 'main');
+    const transcript = readFileSync(commands, 'utf8');
+    for (const settings of [undefined, {}, { snapshot: null }]) {
+        if (settings) writeFileSync(noSnapshot, JSON.stringify(settings));
+        env.PERSONAL_HOME_CONFIG = settings ? noSnapshot : '';
+        for (const options of [[], ['--plist'], ['--publish']]) {
+            const result = os('snapshot', ...options);
+            assert.notEqual(result.code, 0);
+            assert.match(result.error, /Snapshot publishing is not configured/);
+        }
     }
+    assert.equal(readFileSync(commands, 'utf8'), transcript);
+    assert.equal(existsSync(disabled), false);
+    assert.deepEqual(current(), before);
+    assert.equal(origin('rev-parse', 'main'), tip);
 });
 
 test('a sensitive file or a secret blocks the snapshot without printing the secret', () => {

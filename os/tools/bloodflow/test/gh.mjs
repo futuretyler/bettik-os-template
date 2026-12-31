@@ -1,9 +1,10 @@
 // The stand-in for `gh` and GitHub. The pull requests are in github.json, and the commits are in the bare repository.
 import { execFileSync } from 'node:child_process';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const file = join(process.env.WORLD, 'github.json'), args = process.argv.slice(2);
+appendFileSync(join(process.env.WORLD, 'gh.jsonl'), `${JSON.stringify({ host: process.env.GH_HOST, args })}\n`);
 const state = JSON.parse(readFileSync(file, 'utf8'));
 const git = (...rest) => execFileSync('git', ['-C', join(process.env.WORLD, 'origin.git'), ...rest], { encoding: 'utf8' }).trim();
 const option = (name) => args[args.indexOf(name) + 1];

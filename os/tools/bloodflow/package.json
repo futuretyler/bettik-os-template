@@ -6,7 +6,8 @@
   "type": "module",
   "bin": { "bloodflow": "./src/cli.mjs" },
   "scripts": {
-    "test": "node ../decision/build.mjs && (cd ../decision && ~/.blood/bin/blood test) && node --test --test-concurrency=2 'test/*.test.mjs'"
+    "test": "node ../decision/build.mjs && (cd ../decision && ~/.blood/bin/blood test) && node --test --test-concurrency=2 'test/*.test.mjs'",
+    "test:legacy": "node ../decision/build.mjs && node --test --test-concurrency=2 test/build-pr.test.mjs test/build-pr-outage.test.mjs test/clients.test.mjs test/decision.test.mjs test/github-safety.test.mjs test/home.test.mjs test/maintenance.test.mjs test/merge-pr.test.mjs test/migration.test.mjs test/os.test.mjs test/outcomes-reviews.test.mjs test/recover.test.mjs test/snapshot.test.mjs"
   },
   "engines": { "node": ">=22.16" }
 }
