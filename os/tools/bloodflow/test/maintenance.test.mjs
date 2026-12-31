@@ -49,7 +49,7 @@ test('stage all workflows locally without contacting T3 or changing the active v
     assert.match(os('doctor', '--full').error, /bad-program-absent/);
 });
 
-test('restaging unchanged workflows upgrades a format-1 database without changing its decisions', t => {
+test('restaging format-1 workflows preserves recorded decisions and demotes unused automatic activations', t => {
     const previous = env.PERSONAL_BLOODFLOW_HOME, storage = join(root, 'legacy-flows');
     env.PERSONAL_BLOODFLOW_HOME = storage;
     t.after(() => { env.PERSONAL_BLOODFLOW_HOME = previous; });
@@ -79,7 +79,12 @@ test('restaging unchanged workflows upgrades a format-1 database without changin
 
     const legacy = new DatabaseSync(file);
     try {
-        legacy.exec('DROP VIEW approved_versions; ALTER TABLE approvals DROP COLUMN automatic; PRAGMA user_version = 1;');
+        // Format 1 activated newly staged workflows, even if they never ran.
+        legacy.exec(`DROP VIEW approved_versions;
+            ALTER TABLE approvals DROP COLUMN automatic;
+            INSERT INTO approvals(workflow, version, at)
+                SELECT workflow, number, created_at FROM versions WHERE workflow <> 'plan-delivery';
+            PRAGMA user_version = 1;`);
     } finally { legacy.close(); }
     const transport = [ghCalls().length, gitContacts().length], configBefore = readFileSync(config);
     assert.match(stage(), /plan-delivery: version 1, no change, active/);
@@ -87,8 +92,12 @@ test('restaging unchanged workflows upgrades a format-1 database without changin
     try { assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 2); }
     finally { upgraded.close(); }
     assert.deepEqual(decisions(), before);
+    const review = ok(flows('inspect', 'pr-review')).workflow;
+    assert.deepEqual(review.automaticApprovals, [{ version: 1, at: review.versions[0].createdAt }]);
+    assert.deepEqual(review.approvals, []);
     const state = readFileSync(file);
-    stage();
+    const unchanged = stage().split('\n').filter(line => line.includes('no change'));
+    assert.equal(unchanged.length, before.list.workflows.length);
     assert.deepEqual(readFileSync(file), state, 'a second no-op leaves the database bytes unchanged');
     assert.deepEqual(readFileSync(config), configBefore);
     assert.deepEqual([ghCalls().length, gitContacts().length], transport);
